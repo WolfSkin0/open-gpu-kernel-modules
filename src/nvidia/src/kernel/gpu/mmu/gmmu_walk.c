@@ -391,6 +391,17 @@ _gmmuWalkCBLevelAlloc
             pMemDesc[i] = pMemDescTemp;
         }
 
+        if (memdescGetAddressSpace(pMemDesc[i]) == ADDR_FBMEM &&
+            (pUserCtx->pGVAS->flags & VASPACE_FLAGS_RETRY_PTE_ALLOC_IN_SYS))
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "vramevict-dbg: retry-in-sys vas %p page level %p size 0x%x fb %llx VA 0x%llx-0x%llx\n",
+                      pUserCtx->pGVAS, pMemDesc[i], newMemSize,
+                      memdescGetPhysAddr(pMemDesc[i], AT_GPU, 0),
+                      mmuFmtLevelVirtAddrLo(pLevelFmt, vaBase),
+                      mmuFmtLevelVirtAddrHi(pLevelFmt, vaLimit));
+        }
+
         if (memdescGetAddressSpace(pMemDesc[i]) == ADDR_SYSMEM)
         {
             NV_PRINTF(LEVEL_ERROR,

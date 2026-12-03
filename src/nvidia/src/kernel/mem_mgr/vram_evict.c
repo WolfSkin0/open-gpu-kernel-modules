@@ -1220,6 +1220,7 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 
     pMemory->pMemDesc = pNew;
     NV_ASSERT(pOld->RefCount == 1);
+    vidmemEvictLogDmaRanges("release evicted vram", pOld);
     NV_ASSERT_OK(memmgrFree(pGpu, pMemoryManager, pOld->pHeap,
                             RES_GET_CLIENT_HANDLE(pMemory), RES_GET_PARENT_HANDLE(pMemory),
                             0, pMemory->HeapOwner, pOld));
@@ -1740,6 +1741,7 @@ _vePromoteCommit(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, PMA_ALLOC_INFO *p
         pV->tFlushNs = _veNowNs() - tF;
     }
     pV->srcRuns = _veCountRuns(pSys);
+    vidmemEvictLogDmaRanges("promote target vram", pVram);
     pV->dstRuns = _veCountRuns(pVram);
 
     portMemSet(&copyParams, 0, sizeof(copyParams));
