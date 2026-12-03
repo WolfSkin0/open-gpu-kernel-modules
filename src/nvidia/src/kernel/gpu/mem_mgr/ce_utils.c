@@ -876,6 +876,7 @@ ceutilsMemcopy_IMPL
     channelPbInfo.bEncrypt = pParams->bEncrypt;
     channelPbInfo.authTagAddr = pParams->authTagAddr;
     channelPbInfo.encryptIvAddr = pParams->encryptIvAddr;
+    channelPbInfo.srcAliasVA = pParams->srcAliasVA;
 
     srcPageGranularity = pSrcMemDesc->pageArrayGranularity;
     dstPageGranularity = pDstMemDesc->pageArrayGranularity;
