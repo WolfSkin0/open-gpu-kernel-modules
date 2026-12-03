@@ -314,6 +314,22 @@ _veProtection(void *pReqPool, MemoryCharge *pCharge)
     return memacctEvictProtection(pReqPool, pCharge);
 }
 
+// First dmem charge found on any VideoMemory of the client, or NULL.
+static MemoryCharge *
+_veClientCharge(RsClient *pRsClient)
+{
+    RS_ITERATOR it = clientRefIter(pRsClient, NULL, classId(VideoMemory), RS_ITERATE_DESCENDANTS, NV_TRUE);
+
+    while (clientRefIterNext(pRsClient, &it))
+    {
+        Memory *pMemory = dynamicCast(it.pResourceRef->pResource, Memory);
+
+        if (pMemory != NULL && pMemory->pCharge != NULL)
+            return pMemory->pCharge;
+    }
+    return NULL;
+}
+
 static NvBool
 _veClientHasThirdPartyP2P(RsClient *pRsClient)
 {
@@ -878,7 +894,11 @@ _veRemapOne(OBJGPU *pGpu, VE_MAP *pMap, MEMORY_DESCRIPTOR *pNew,
 // Undo _veRemapOne: write the PTEs back to the original VRAM sub-memdesc and
 // restore the mapping record, then free the system memory sub-memdesc.
 //
-static void
+//
+// Returns NV_FALSE if the PTEs could not be written back: the mapping then
+// still points at the new backing, which the caller must not free.
+//
+static NvBool
 _veRestoreOne(OBJGPU *pGpu, VE_MAP *pMap, MEMORY_DESCRIPTOR *pOldSub,
               GMMU_APERTURE oldAperture, NvBool bOldNeedL2Inval)
 {
@@ -888,11 +908,11 @@ _veRestoreOne(OBJGPU *pGpu, VE_MAP *pMap, MEMORY_DESCRIPTOR *pOldSub,
 
     if (_veWritePtes(pGpu, pMap, pOldSub, &aperture, &bVolatile) != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "vramevict: rollback of mapping at 0x%llx failed, mapping left on sysmem\n",
+        NV_PRINTF(LEVEL_ERROR, "vramevict: rollback of mapping at 0x%llx failed; mapping stays on the new backing, which is leaked\n",
                   pMap->pDmi->DmaOffset);
         memdescFree(pOldSub);
         memdescDestroy(pOldSub);
-        return;
+        return NV_FALSE;
     }
 
     pMap->pDmi->pMemDesc                 = pOldSub;
@@ -900,6 +920,7 @@ _veRestoreOne(OBJGPU *pGpu, VE_MAP *pMap, MEMORY_DESCRIPTOR *pOldSub,
     pMap->pDmi->bNeedL2InvalidateAtUnmap = bOldNeedL2Inval;
     memdescFree(pNewSub);
     memdescDestroy(pNewSub);
+    return NV_TRUE;
 }
 
 static NvU32
@@ -1125,12 +1146,22 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 
     if (status != NV_OK)
     {
-        NvU32 failed = i;
+        NvU32  failed = i;
+        NvBool bStuck = NV_FALSE;
 
         for (i = failed; i > 0; i--)
-            _veRestoreOne(pGpu, &pV->maps[i - 1], pV->oldSubs[i - 1],
-                          pV->oldApertures[i - 1], pV->oldNeedL2Inval[i - 1]);
+        {
+            if (!_veRestoreOne(pGpu, &pV->maps[i - 1], pV->oldSubs[i - 1],
+                               pV->oldApertures[i - 1], pV->oldNeedL2Inval[i - 1]))
+                bStuck = NV_TRUE;
+        }
         _veInvalidateTlbs(pGpu, pV, failed);
+        if (bStuck)
+        {
+            // A mapping still references pNew: leaking it is the only safe option.
+            NV_PRINTF(LEVEL_ERROR, "vramevict: leaking %llu KiB of sysmem after a failed rollback\n", size >> 10);
+            return status;
+        }
         goto fail_free;
     }
 
@@ -1689,10 +1720,21 @@ _vePromoteCommit(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, PMA_ALLOC_INFO *p
 
         NV_PRINTF(LEVEL_ERROR, "vramevict: promote remap %u/%u failed: 0x%x, rolling back\n",
                   failed, pV->numMaps, status);
+        NvBool bStuck = NV_FALSE;
+
         for (i = failed; i > 0; i--)
-            _veRestoreOne(pGpu, &pV->maps[i - 1], pV->oldSubs[i - 1],
-                          pV->oldApertures[i - 1], pV->oldNeedL2Inval[i - 1]);
+        {
+            if (!_veRestoreOne(pGpu, &pV->maps[i - 1], pV->oldSubs[i - 1],
+                               pV->oldApertures[i - 1], pV->oldNeedL2Inval[i - 1]))
+                bStuck = NV_TRUE;
+        }
         _veInvalidateTlbs(pGpu, pV, failed);
+        if (bStuck)
+        {
+            // A mapping still references pVram's pages: leak them rather than free them under it.
+            NV_PRINTF(LEVEL_ERROR, "vramevict: leaking %llu KiB of VRAM after a failed promotion rollback\n", size >> 10);
+            return status;
+        }
         goto fail_vram;
     }
     _veInvalidateTlbs(pGpu, pV, pV->numMaps);
@@ -2491,6 +2533,31 @@ vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject)
     t0   = _veNowNs();
 
     status = _vePromoteAlloc(pGpu, pMemory, pV, pHeap->pPmaObject, &pInfo);
+    if (status == NV_ERR_NO_MEMORY)
+    {
+        //
+        // Make room the way an allocation by the owner would: the owner is the
+        // requester, so idle memory yields and active memory only if the owner
+        // outranks it. Without any charged object of the owner its cgroup is
+        // unknown; do not evict on its behalf then.
+        //
+        void *pOwnerPool = memacctChargePool(_veClientCharge(pRsClient));
+
+        if (pOwnerPool != NULL || memacctActiveImplementation() != CGROUP_IMPL_OS)
+        {
+            if (rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM) == NV_OK)
+            {
+                NvU64 freed = vidmemEvictForAlloc(pGpu, pRsClient, size, pOwnerPool);
+
+                rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+                if (freed != 0)
+                {
+                    portMemSet(pV, 0, sizeof(*pV));
+                    status = _vePromoteAlloc(pGpu, pMemory, pV, pHeap->pPmaObject, &pInfo);
+                }
+            }
+        }
+    }
     if (status != NV_OK)
     {
         NV_PRINTF(LEVEL_ERROR, "vramevict: on-demand promote of %llu KiB for export/map: no VRAM (0x%x), left in sysmem\n",
