@@ -2363,9 +2363,9 @@ NvU32 osVramQuarantineSecs(void)
     return os_vram_quarantine_secs();
 }
 
-NvBool osVramReclaimCompressed(void)
+NvU32 osVramReclaimCompressed(void)
 {
-    return os_vram_reclaim_compressed() != 0;
+    return os_vram_reclaim_compressed();
 }
 
 NvU32 osVramReclaimCompressedPid(void)

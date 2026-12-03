@@ -184,6 +184,7 @@ typedef struct
     // Virtual-mode copy engine with FB aliases per compressible kind (vram_reclaim_compressed).
     CeUtils       *pCeUtilsV;
     NvU64          winVA[VE_NUM_WINDOWS];
+    NvU64          dstWinVA[VE_NUM_WINDOWS];
     NvU64          winSize[VE_NUM_WINDOWS];
     NvHandle       hKindPhys;
     NvBool         bCeSetupDone;
@@ -511,7 +512,9 @@ _veCanMoveKind(OBJGPU *pGpu, NvU32 kind, NvU32 pid)
     if (!memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_COMPRESSIBLE, kind))
         return NV_TRUE;
     onlyPid = osVramReclaimCompressedPid();
-    return osVramReclaimCompressed() && pS->pCeUtilsV != NULL && (onlyPid == 0 || onlyPid == pid);
+    if (osVramReclaimCompressed() < (memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_Z, kind) ? 2 : 1))
+        return NV_FALSE;
+    return pS->pCeUtilsV != NULL && (onlyPid == 0 || onlyPid == pid);
 }
 
 // Returns VE_INEL_COUNT if pMemory may be evicted, else the first reason it may not.
@@ -1285,6 +1288,11 @@ static const NvU64 s_veWinSize[VE_NUM_WINDOWS]     = { 64ULL * VE_MIB, 1024ULL *
 // for the owner's page size is rewritten with the surface's own pages, kind
 // and compression info, piece by piece, and copied linearly from.
 //
+// Depth/stencil kinds arrange the bytes of a GOB differently from what a
+// kind-less write stores, so for those the system memory copy is written
+// through a second window that mirrors the mapping the owner gets of it
+// (uncompressed depth/stencil kind, same page size).
+//
 static NV_STATUS
 _veMirrorCopy(OBJGPU *pGpu, VE_GPU_STATE *pS, MEMORY_DESCRIPTOR *pOld, MEMORY_DESCRIPTOR *pNew, NvU64 pageSize)
 {
@@ -1293,9 +1301,11 @@ _veMirrorCopy(OBJGPU *pGpu, VE_GPU_STATE *pS, MEMORY_DESCRIPTOR *pOld, MEMORY_DE
     OBJVASPACE       *pVAS;
     NvU64             size = memdescGetSize(pOld);
     NvU64             winVA = 0;
+    NvU64             dstWinVA = 0;
     NvU64             winSize = 0;
     NvU64             off;
     NvU32             w;
+    NvBool            bZ = memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_Z, memdescGetPteKind(pOld));
     NV_STATUS         status = NV_OK;
 
     if (pS->pCeUtilsV == NULL || pS->pCeUtilsV->pChannel == NULL)
@@ -1305,17 +1315,19 @@ _veMirrorCopy(OBJGPU *pGpu, VE_GPU_STATE *pS, MEMORY_DESCRIPTOR *pOld, MEMORY_DE
     {
         if (s_veWinPageSize[w] == pageSize)
         {
-            winVA   = pS->winVA[w];
-            winSize = pS->winSize[w];
+            winVA    = pS->winVA[w];
+            dstWinVA = pS->dstWinVA[w];
+            winSize  = pS->winSize[w];
         }
     }
-    if (winVA == 0 || pVAS == NULL || (size % pageSize) != 0)
+    if (winVA == 0 || pVAS == NULL || (size % pageSize) != 0 || (bZ && dstWinVA == 0))
         return NV_ERR_NOT_SUPPORTED;
 
     for (off = 0; off < size && status == NV_OK; off += winSize)
     {
         NvU64                  len  = NV_MIN(winSize, size - off);
         MEMORY_DESCRIPTOR     *pSub = NULL;
+        MEMORY_DESCRIPTOR     *pDstSub = NULL;
         COMPR_INFO             comprInfo;
         NvU32                  kind;
         DMA_PAGE_ARRAY         pageArray;
@@ -1338,17 +1350,49 @@ _veMirrorCopy(OBJGPU *pGpu, VE_GPU_STATE *pS, MEMORY_DESCRIPTOR *pOld, MEMORY_DE
                                           NVLINK_INVALID_FABRIC_ADDR, DMA_DEFER_TLB_INVALIDATE,
                                           NV_FALSE, pageSize);
         }
+        if (status == NV_OK && bZ)
+        {
+            GMMU_APERTURE aperture;
+
+            status = memdescCreateSubMem(&pDstSub, pNew, pGpu, off, len);
+            if (status == NV_OK)
+            {
+                memdescSetPteKind(pDstSub, memmgrGetUncompressedKind_HAL(pGpu, pMemoryManager,
+                                                                         memdescGetPteKind(pOld), NV_FALSE));
+                memdescSetPageSize(pDstSub, AT_GPU, pageSize);
+                status = memmgrGetKindComprFromMemDesc(pMemoryManager, pDstSub, 0, &kind, &comprInfo);
+            }
+            if (status == NV_OK)
+            {
+                aperture = (memdescGetCpuCacheSnoop(pDstSub) == MEMDESC_CACHE_SNOOP_DISABLE) ?
+                           GMMU_APERTURE_SYS_NONCOH : GMMU_APERTURE_SYS_COH;
+                dmaPageArrayInitWithFlags(&pageArray, memdescGetPteArray(pDstSub, AT_GPU),
+                                          memdescGetContiguity(pDstSub, AT_GPU) ? 1 : pDstSub->PageCount, 0, 0);
+                pageArray.PteAdjust = pDstSub->PteAdjust;
+                status = dmaUpdateVASpace_HAL(pGpu, pDma, pVAS, pDstSub, NULL, dstWinVA, dstWinVA + len - 1,
+                                              DMA_UPDATE_VASPACE_FLAGS_UPDATE_ALL |
+                                              DMA_UPDATE_VASPACE_FLAGS_ALLOW_REMAP,
+                                              &pageArray, &comprInfo, 0, NV_MMU_PTE_VALID_TRUE,
+                                              aperture,
+                                              dmaIsDefaultGpuUncached_HAL(pDma, pDstSub, aperture, NV_FALSE),
+                                              BUS_INVALID_PEER, NVLINK_INVALID_FABRIC_ADDR,
+                                              DMA_DEFER_TLB_INVALIDATE, NV_FALSE, pageSize);
+            }
+        }
         if (status == NV_OK)
         {
             gvaspaceInvalidateTlb(dynamicCast(pVAS, OBJGVASPACE), pGpu, PTE_DOWNGRADE);
             copy.pSrcMemDesc  = pSub;
-            copy.pDstMemDesc  = pNew;
-            copy.dstOffset    = off;
+            copy.pDstMemDesc  = (pDstSub != NULL) ? pDstSub : pNew;
+            copy.dstOffset    = (pDstSub != NULL) ? 0 : off;
             copy.length       = len;
             copy.flags        = NV0050_CTRL_MEMCOPY_FLAGS_DEFAULT;
             copy.srcVirtualVA = winVA;
+            copy.dstVirtualVA = (pDstSub != NULL) ? dstWinVA : 0;
             status = ceutilsMemcopy(pS->pCeUtilsV, &copy);
         }
+        if (pDstSub != NULL)
+            memdescDestroy(pDstSub);
         memdescDestroy(pSub);
     }
     return status;
@@ -1370,6 +1414,7 @@ _veCeSetup(NvU32 gpuInstance, void *pArgs)
     OBJCHANNEL    *pChannel;
     RM_API        *pRmApi;
     NvU32          w;
+    NvU32          i;
     NvU32          numAliases = 0;
 
     if (pGpu == NULL || gpuInstance >= NV_MAX_DEVICES)
@@ -1431,11 +1476,13 @@ _veCeSetup(NvU32 gpuInstance, void *pArgs)
         goto out;
 
     //
-    // One window per page size, pre-mapped onto the alias so its page tables
-    // exist; copies only rewrite PTEs inside the window.
+    // Two windows per page size (source and destination), pre-mapped onto the
+    // alias so their page tables exist; copies only rewrite PTEs inside them.
     //
-    for (w = 0; w < VE_NUM_WINDOWS; w++)
+    for (i = 0; i < 2 * VE_NUM_WINDOWS; i++)
     {
+        NvU64                      *pWinVA = (i < VE_NUM_WINDOWS) ? &pS->winVA[i % VE_NUM_WINDOWS] :
+                                                                    &pS->dstWinVA[i % VE_NUM_WINDOWS];
         NV_MEMORY_ALLOCATION_PARAMS virtParams = {0};
         NVOS46_PARAMETERS           mapParams  = {0};
         NvHandle                    hVirt = 0;
@@ -1443,7 +1490,8 @@ _veCeSetup(NvU32 gpuInstance, void *pArgs)
         NvU32                       mapPage;
         NV_STATUS                   status;
 
-        if (pS->winVA[w] != 0)
+        w = i % VE_NUM_WINDOWS;
+        if (*pWinVA != 0)
             continue;
         switch (s_veWinPageSize[w])
         {
@@ -1496,18 +1544,18 @@ _veCeSetup(NvU32 gpuInstance, void *pArgs)
             status = pRmApi->Map(pRmApi, &mapParams);
             if (status == NV_OK)
             {
-                pS->winVA[w]   = mapParams.dmaOffset;
+                *pWinVA        = mapParams.dmaOffset;
                 pS->winSize[w] = s_veWinSize[w];
                 numAliases++;
             }
             rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
         }
         if (status != NV_OK)
-            NV_PRINTF(LEVEL_ERROR, "vramevict: copy window for %llu KiB pages failed: 0x%x\n",
-                      s_veWinPageSize[w] >> 10, status);
+            NV_PRINTF(LEVEL_ERROR, "vramevict: %s copy window for %llu KiB pages failed: 0x%x\n",
+                      (i < VE_NUM_WINDOWS) ? "source" : "destination", s_veWinPageSize[w] >> 10, status);
     }
     NV_PRINTF(LEVEL_ERROR, "vramevict: virtual-mode copy engine ready, %u of %u copy window(s) for compressed surfaces\n",
-              numAliases, VE_NUM_WINDOWS);
+              numAliases, 2 * VE_NUM_WINDOWS);
 out:
     pS->bCeSetupDone   = NV_TRUE;
     pS->ceSetupPending = 0;
@@ -1521,6 +1569,7 @@ _veCeDestroy(VE_GPU_STATE *pS)
         objDelete(pS->pCeUtilsV);
     pS->pCeUtilsV = NULL;
     portMemSet(pS->winVA, 0, sizeof(pS->winVA));
+    portMemSet(pS->dstWinVA, 0, sizeof(pS->dstWinVA));
     portMemSet(pS->winSize, 0, sizeof(pS->winSize));
     pS->hKindPhys     = 0;
     pS->bCeSetupDone  = NV_FALSE;

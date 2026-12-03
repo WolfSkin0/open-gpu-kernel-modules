@@ -150,6 +150,7 @@ typedef struct
     NvU64 encryptIvAddr;
 
     NvBool bSrcVirtual;  // Virtual mode only: srcAddr is a VA in the channel's VAS, used as is
+    NvBool bDstVirtual;  // Virtual mode only: dstAddr is a VA in the channel's VAS, used as is
 
 } CHANNEL_PB_INFO;
 
