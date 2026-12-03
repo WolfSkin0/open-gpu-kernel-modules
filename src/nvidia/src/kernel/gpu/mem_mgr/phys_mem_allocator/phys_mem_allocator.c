@@ -2249,3 +2249,14 @@ pmaGetFreeUnprotectedMemory
 
     portSyncSpinlockRelease(pPma->pPmaLock);
 }
+
+void
+pmaRepublishStats
+(
+    PMA *pPma
+)
+{
+    portSyncSpinlockAcquire(pPma->pPmaLock);
+    pPma->pStatsUpdateCb(pPma->pStatsUpdateCtx, pPma->pmaStats.numFreeFrames);
+    portSyncSpinlockRelease(pPma->pPmaLock);
+}
