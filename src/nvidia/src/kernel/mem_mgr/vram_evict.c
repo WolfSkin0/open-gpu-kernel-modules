@@ -1195,8 +1195,8 @@ fail_free:
     return status;
 }
 
-NvU64
-vidmemEvictForAlloc(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void *pReqPool)
+static NvU64
+_veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void *pReqPool)
 {
     RmClient  *pReqRmClient = dynamicCast(pRequester, RmClient);
     NvU32      reqPid       = (pReqRmClient != NULL) ? pReqRmClient->ProcID : 0;
@@ -1456,6 +1456,14 @@ done:
     portMemFree(pV);
     portMemFree(pCands);
     return freed;
+}
+
+NvU64
+vidmemEvictForAlloc(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void *pReqPool)
+{
+    if (!osVramReclaimEnabled())
+        return 0;
+    return _veEvictForAllocImpl(pGpu, pRequester, bytesNeeded, pReqPool);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -2375,6 +2383,8 @@ _veMaybeQueueTrim(OBJGPU *pGpu, VE_GPU_STATE *pS, NvU64 now)
     NvU64  freeBytes = 0;
     NvU64  period;
 
+    if (!osVramReclaimEnabled())
+        return;
     if (pHeap == NULL || pHeap->pPmaObject == NULL)
         return;
     pmaGetTotalMemory(pHeap->pPmaObject, &total);
@@ -2409,6 +2419,8 @@ static volatile NvU64 s_veBudgetBonus[NV_MAX_DEVICES];
 NvU64
 vidmemEvictBudgetBonus(OBJGPU *pGpu)
 {
+    if (!osVramReclaimEnabled())
+        return 0;
     return (pGpu != NULL && pGpu->gpuInstance < NV_MAX_DEVICES) ? s_veBudgetBonus[pGpu->gpuInstance] : 0;
 }
 

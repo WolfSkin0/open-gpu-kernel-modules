@@ -3738,3 +3738,17 @@ void* NV_API_CALL os_cgroup_get_from_fd(NvU32 fd) { return NULL; }
 void NV_API_CALL os_cgroup_put(void *cgroup) {}
 void NV_API_CALL os_cgroup_get(void *cgroup) {}
 #endif
+
+/*
+ * Runtime switch for VRAM reclaim, writable through
+ * /sys/module/nvidia/parameters/vram_reclaim. 0 stops new evictions,
+ * trims and the budget bonus; objects already in system memory are still
+ * promoted back.
+ */
+static int nv_vram_reclaim = 1;
+module_param_named(vram_reclaim, nv_vram_reclaim, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_enabled(void)
+{
+    return READ_ONCE(nv_vram_reclaim) != 0;
+}
