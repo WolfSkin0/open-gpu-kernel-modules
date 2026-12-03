@@ -954,8 +954,10 @@ vidmemEvictLogDmaRanges(const char *what, MEMORY_DESCRIPTOR *pMd)
         }
         prev = cur;
     }
-    NV_PRINTF(LEVEL_ERROR, "vramevict-dbg: %s memdesc %p size %llu KiB refs %u dups %u runs %u:%s%s\n",
-              what, pMd, size >> 10, pMd->RefCount, pMd->DupCount, runs, buf, runs > 12 ? " ..." : "");
+    NV_PRINTF(LEVEL_ERROR, "vramevict-dbg: %s memdesc %p size %llu KiB refs %u dups %u cpu %llx runs %u:%s%s\n",
+              what, pMd, size >> 10, pMd->RefCount, pMd->DupCount,
+              (memdescGetAddressSpace(pMd) == ADDR_SYSMEM) ? (NvU64)(pMd->_pteArray[0] + pMd->PteAdjust) : 0ULL,
+              runs, buf, runs > 12 ? " ..." : "");
 }
 
 static NvU32

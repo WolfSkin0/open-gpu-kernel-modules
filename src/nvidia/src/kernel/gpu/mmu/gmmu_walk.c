@@ -391,6 +391,18 @@ _gmmuWalkCBLevelAlloc
             pMemDesc[i] = pMemDescTemp;
         }
 
+        if (memdescGetAddressSpace(pMemDesc[i]) == ADDR_SYSMEM)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "vramevict-dbg: sysmem page level %p size 0x%x gpu %llx cpu %llx flags 0x%llx vas flags 0x%x VA 0x%llx-0x%llx\n",
+                      pMemDesc[i], newMemSize,
+                      memdescGetPhysAddr(pMemDesc[i], AT_GPU, 0),
+                      (NvU64)(pMemDesc[i]->_pteArray[0] + pMemDesc[i]->PteAdjust),
+                      (NvU64)pMemDesc[i]->_flags, pUserCtx->pGVAS->flags,
+                      mmuFmtLevelVirtAddrLo(pLevelFmt, vaBase),
+                      mmuFmtLevelVirtAddrHi(pLevelFmt, vaLimit));
+        }
+
 #if NV_PRINTF_STRINGS_ALLOWED
         NV_PRINTF(LEVEL_INFO,
                   "[GPU%u]: [%s] PA 0x%llX (0x%X bytes) for VA 0x%llX-0x%llX\n",
@@ -547,6 +559,15 @@ _gmmuWalkCBLevelFree
         if (NULL == pMemDesc[i])
         {
             continue;
+        }
+
+        if (memdescGetAddressSpace(pMemDesc[i]) == ADDR_SYSMEM)
+        {
+            NV_PRINTF(LEVEL_ERROR,
+                      "vramevict-dbg: free sysmem page level %p gpu %llx cpu %llx VA 0x%llx\n",
+                      pMemDesc[i], memdescGetPhysAddr(pMemDesc[i], AT_GPU, 0),
+                      (NvU64)(pMemDesc[i]->_pteArray[0] + pMemDesc[i]->PteAdjust),
+                      mmuFmtLevelVirtAddrLo(pLevelFmt, vaBase));
         }
 
 #if NV_PRINTF_STRINGS_ALLOWED
