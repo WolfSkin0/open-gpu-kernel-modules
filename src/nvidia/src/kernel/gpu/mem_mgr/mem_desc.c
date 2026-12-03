@@ -2814,6 +2814,47 @@ NvU32 memdescGetPteArraySize(MEMORY_DESCRIPTOR *pMemDesc, ADDRESS_TRANSLATION ad
     return 1;
 }
 
+/*
+ * vramevict debug: report sysmem memdescs whose GPU address falls back to
+ * the raw CPU physical address because no IOMMU mapping exists for the GPU.
+ * With DMA remapping on, such an address faults in the IOMMU.
+ */
+static void
+_memdescDbgRawSysmem(MEMORY_DESCRIPTOR *pMemDesc, OBJGPU *pGpu)
+{
+    static MEMORY_DESCRIPTOR *seen[64];
+    static NvU32 nSeen;
+    NvU32 i;
+    NvU32 n;
+
+    if (pGpu->busInfo.iovaspaceId == NV_IOVA_DOMAIN_NONE ||
+        memdescGetFlag(pMemDesc, MEMDESC_FLAGS_GUEST_ALLOCATED) ||
+        memdescGetFlag(pMemDesc, MEMDESC_FLAGS_CPU_ONLY))
+        return;
+    if (!pMemDesc->Allocated &&
+        !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_EXT_PAGE_ARRAY_MEM) &&
+        !memdescGetFlag(pMemDesc, MEMDESC_FLAGS_PEER_IO_MEM))
+        return;
+    if (nSeen >= 512)
+        return;
+    n = (nSeen < 64) ? nSeen : 64;
+    for (i = 0; i < n; i++)
+    {
+        if (seen[i] == pMemDesc)
+            return;
+    }
+    seen[nSeen % 64] = pMemDesc;
+    nSeen++;
+    NV_PRINTF(LEVEL_ERROR,
+              "vramevict-dbg: raw sysmem GPU address: memdesc %p size %llu pages %llu flags 0x%llx alloc %u refs %u dups %u root %p parent %p cpu %llx\n",
+              pMemDesc, pMemDesc->Size, pMemDesc->PageCount, (NvU64)pMemDesc->_flags,
+              (NvU32)pMemDesc->Allocated, pMemDesc->RefCount, pMemDesc->DupCount,
+              memdescGetRootMemDesc(pMemDesc, NULL), pMemDesc->_pParentDescriptor,
+              (NvU64)(pMemDesc->_pteArray[0] + pMemDesc->PteAdjust));
+    if (nSeen <= 32)
+        osVramDebugDumpStack();
+}
+
 /*!
  *  @brief Return page array
  *
@@ -2888,6 +2929,8 @@ memdescGetPteArrayForGpu
             // If no IOMMU mapping exists in the default IOVASPACE, fall
             // through and use the physical memory descriptor instead.
             //
+            if (pGpu != NULL && pMemDesc->_addressSpace == ADDR_SYSMEM)
+                _memdescDbgRawSysmem(pMemDesc, pGpu);
         }
         default:
         {
