@@ -193,6 +193,14 @@ struct semaphore nv_system_power_state_lock;
 #include <linux/suspend.h>
 
 static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *unused);
+
+/*
+ * Set between PM_RESTORE_PREPARE and PM_POST_RESTORE: this kernel is about to
+ * be replaced by a hibernation image. The freeze it runs on our devices only
+ * has to stop the GPU; whatever state it holds is discarded with the kernel.
+ */
+static NvBool nv_pm_restoring_image = NV_FALSE;
+
 static struct notifier_block nv_pm_nb = {
     .notifier_call = nv_pm_notifier,
 };
@@ -4690,6 +4698,14 @@ static int nv_pm_notifier(struct notifier_block *nb, unsigned long event, void *
     const char *name;
 
     switch (event) {
+    case PM_RESTORE_PREPARE:
+        WRITE_ONCE(nv_pm_restoring_image, NV_TRUE);
+        return NOTIFY_OK;
+
+    case PM_POST_RESTORE:
+        WRITE_ONCE(nv_pm_restoring_image, NV_FALSE);
+        return NOTIFY_OK;
+
     case PM_SUSPEND_PREPARE:
         power_state = NV_POWER_STATE_IN_STANDBY;
         name = "suspend";
@@ -4812,6 +4828,7 @@ nvidia_suspend(
     struct pci_dev *pci_dev = NULL;
     nv_linux_state_t *nvl;
     nv_state_t *nv;
+    NvBool bDiscardForRestore;
 
     if (dev_is_pci(dev))
     {
@@ -4869,9 +4886,21 @@ nvidia_suspend(
         goto pci_pm;
     }
 
+    //
+    // Quiescing the boot kernel's GPU before a hibernation image is restored
+    // (nvidia loaded from the initramfs): nothing in this kernel needs to
+    // survive, and the procfs suspend interface is never used here, so do not
+    // require it. Power the GPU down without file-backed preservation; RM
+    // keeps what a thaw would need in system memory, in case the restore is
+    // abandoned.
+    //
+    bDiscardForRestore = READ_ONCE(nv_pm_restoring_image) &&
+                         (pm_action == NV_PM_ACTION_HIBERNATE) &&
+                         !is_procfs_suspend;
+
     if (nv->preserve_vidmem_allocations &&
         nv_dev_needs_vidmem_preservation(nv) &&
-        !is_procfs_suspend)
+        !is_procfs_suspend && !bDiscardForRestore)
     {
         NV_DEV_PRINTF(NV_DBG_ERRORS, nv,
                       "PreserveVideoMemoryAllocations module parameter is set. "
@@ -4883,7 +4912,20 @@ nvidia_suspend(
 
     nvidia_modeset_suspend(nv->gpu_id);
 
-    status = nv_power_management(nv, pm_action);
+    if (bDiscardForRestore)
+    {
+        NvBool bPreserve = nv->preserve_vidmem_allocations;
+
+        nv_printf(NV_DBG_ERRORS,
+                  "NVRM: quiescing GPU before hibernation image restore (state discarded)\n");
+        nv->preserve_vidmem_allocations = NV_FALSE;
+        status = nv_power_management(nv, pm_action);
+        nv->preserve_vidmem_allocations = bPreserve;
+    }
+    else
+    {
+        status = nv_power_management(nv, pm_action);
+    }
 
     nv->flags |= NV_FLAG_SUSPENDED;
 
