@@ -2363,6 +2363,11 @@ NvU32 osVramQuarantineSecs(void)
     return os_vram_quarantine_secs();
 }
 
+NvBool osVramReclaimCompressed(void)
+{
+    return os_vram_reclaim_compressed() != 0;
+}
+
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)
 {
     NvU32 gpuMode   = gpuGetMode(pGpu);

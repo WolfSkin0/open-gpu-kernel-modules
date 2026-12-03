@@ -3782,3 +3782,17 @@ NvU32 NV_API_CALL os_vram_quarantine_secs(void)
 {
     return READ_ONCE(nv_vram_quarantine);
 }
+
+/*
+ * /sys/module/nvidia/parameters/vram_reclaim_compressed: also move objects
+ * with compressible PTE kinds, copying them with the copy engine through an
+ * alias of video memory mapped with their own kind. 0 (default) leaves them
+ * in video memory.
+ */
+static int nv_vram_reclaim_compressed;
+module_param_named(vram_reclaim_compressed, nv_vram_reclaim_compressed, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_compressed(void)
+{
+    return READ_ONCE(nv_vram_reclaim_compressed) != 0;
+}
