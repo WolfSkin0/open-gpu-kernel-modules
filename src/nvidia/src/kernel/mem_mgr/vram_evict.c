@@ -129,6 +129,7 @@ typedef struct
     TMR_EVENT     *pTmrEvent;
     NvBool         bTimerArmed;
     NvBool         bRootPoolCaptured;
+    NvBool         bSuspended;
     NvBool         bFastTick;
     NvU64          lastTrimNs;
     volatile NvU32 trimPending;
@@ -1984,6 +1985,16 @@ _vePromoteTick(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pEvent)
         return NV_OK;
     pS = &s_veState[pGpu->gpuInstance];
 
+    //
+    // Never touch the GPU while it is suspending, suspended or resuming;
+    // vidmemEvictResume re-arms the timer once the GPU is back.
+    //
+    if (pS->bSuspended || !FULL_GPU_SANITY_CHECK(pGpu))
+    {
+        pS->bTimerArmed = NV_FALSE;
+        return NV_OK;
+    }
+
     if (!pS->bRootPoolCaptured)
     {
         pS->bRootPoolCaptured = NV_TRUE;
@@ -2065,6 +2076,44 @@ vidmemEvictNoteFreed(OBJGPU *pGpu, NvU32 pid, NvU64 size)
     pS->evictedBytes -= NV_MIN(pS->evictedBytes, size);
     pS->needFree      = 0;
     _vePidAdjust(pS, pid, size, NV_FALSE);
+}
+
+//
+// GPU suspend/hibernate with state preserved: stop the timer, keep everything
+// else (evicted objects stay in system memory, tracked for promotion).
+//
+void
+vidmemEvictSuspend(OBJGPU *pGpu)
+{
+    VE_GPU_STATE *pS;
+
+    if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
+        return;
+    pS = &s_veState[pGpu->gpuInstance];
+    pS->bSuspended = NV_TRUE;
+    if (pS->pTmrEvent != NULL)
+        tmrEventDestroy(GPU_GET_TIMER(pGpu), pS->pTmrEvent);
+    pS->pTmrEvent   = NULL;
+    pS->bTimerArmed = NV_FALSE;
+    pS->bFastTick   = NV_FALSE;
+    pS->numChans    = 0;
+    NV_PRINTF(LEVEL_ERROR, "vramevict: suspend: timer stopped, %llu MiB stays in system memory\n",
+              pS->evictedBytes / VE_MIB);
+}
+
+void
+vidmemEvictResume(OBJGPU *pGpu)
+{
+    VE_GPU_STATE *pS;
+
+    if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
+        return;
+    pS = &s_veState[pGpu->gpuInstance];
+    pS->bSuspended  = NV_FALSE;
+    pS->lastEvictNs = _veNowNs();
+    _veArmPromotion(pGpu);
+    NV_PRINTF(LEVEL_ERROR, "vramevict: resume: timer re-armed, %llu MiB in system memory to promote when used\n",
+              pS->evictedBytes / VE_MIB);
 }
 
 void
