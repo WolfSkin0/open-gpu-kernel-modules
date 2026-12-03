@@ -109,6 +109,10 @@ NV_STATUS   NV_API_CALL  os_pci_write_dword               (void *, NvU32, NvU32)
 NvBool      NV_API_CALL  os_pci_remove_supported          (void);
 void        NV_API_CALL  os_pci_remove                    (void *);
 void*       NV_API_CALL  os_map_kernel_space              (NvU64, NvU64, NvU32);
+#define OS_DMEM_EVICT_ALLOWED 0
+#define OS_DMEM_EVICT_LOW     1
+#define OS_DMEM_EVICT_MIN     2
+
 void*       NV_API_CALL  os_map_device_paddr_range_protected (NvU64, NvU64);
 NvBool      NV_API_CALL  os_is_tdisp_tdi_run_state        (void *nv_state);
 void        NV_API_CALL  os_unmap_kernel_space            (void *, NvU64);
@@ -311,6 +315,8 @@ NV_STATUS NV_API_CALL os_dmem_cgroup_try_charge(void *region, NvU64 size, void *
 void NV_API_CALL os_dmem_cgroup_uncharge(void *pool, NvU64 size);
 void NV_API_CALL os_dmem_cgroup_pool_state_put(void *pool);
 NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low);
+NvU32 NV_API_CALL os_dmem_cgroup_evict_protection(void *requester_pool, void *victim_pool, void *root_pool);
+void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region);
 void* NV_API_CALL os_cgroup_get_from_fd(NvU32 fd);
 void NV_API_CALL os_cgroup_put(void *cgroup);
 void NV_API_CALL os_cgroup_get(void *cgroup);
@@ -323,6 +329,8 @@ void* NV_API_CALL os_cgroup_parent(void *cgroup);
 #define os_dmem_cgroup_uncharge(...)
 #define os_dmem_cgroup_pool_state_put(...)
 #define os_dmem_cgroup_state_evict_valuable(...) NV_FALSE
+#define os_dmem_cgroup_evict_protection(...)     OS_DMEM_EVICT_ALLOWED
+#define os_dmem_cgroup_get_current_pool(...)     NULL
 #define os_cgroup_get_from_fd(...)               NULL
 #define os_cgroup_put(...)
 #define os_cgroup_get(...)

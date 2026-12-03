@@ -3657,11 +3657,51 @@ void NV_API_CALL os_dmem_cgroup_pool_state_put(void *pool)
 
 NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low)
 {
-    bool kernel_ret_hit_low;
+    bool kernel_ret_hit_low = false;
     NvBool kernel_result = dmem_cgroup_state_evict_valuable(limit_pool, test_pool, ignore_low, &kernel_ret_hit_low);
     if (ret_hit_low)
         *ret_hit_low = kernel_ret_hit_low;
     return kernel_result;
+}
+
+NvU32 NV_API_CALL os_dmem_cgroup_evict_protection(void *requester_pool, void *victim_pool, void *root_pool)
+{
+    struct dmem_cgroup_pool_state *limit = NULL;
+    bool hit_low = false;
+    bool ok;
+
+    if (victim_pool == NULL)
+        return OS_DMEM_EVICT_ALLOWED;
+#if defined(NV_DMEM_CGROUP_GET_COMMON_ANCESTOR_PRESENT)
+    if (requester_pool != NULL)
+        limit = dmem_cgroup_get_common_ancestor(victim_pool, requester_pool);
+#endif
+    /*
+     * An explicit root limit makes evict_valuable return true without
+     * looking at protection. A NULL limit computes protection relative to
+     * the root, which is what a requester in another top-level subtree should
+     * see.
+     */
+    if (limit != NULL && limit == root_pool)
+    {
+        dmem_cgroup_pool_state_put(limit);
+        limit = NULL;
+    }
+    ok = dmem_cgroup_state_evict_valuable(limit, victim_pool, false, &hit_low);
+    if (limit != NULL)
+        dmem_cgroup_pool_state_put(limit);
+    if (ok)
+        return OS_DMEM_EVICT_ALLOWED;
+    return hit_low ? OS_DMEM_EVICT_LOW : OS_DMEM_EVICT_MIN;
+}
+
+void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region)
+{
+    struct dmem_cgroup_pool_state *pool = NULL;
+
+    if (region == NULL || dmem_cgroup_try_charge(region, 0, &pool, NULL) != 0)
+        return NULL;
+    return pool;
 }
 #else // !defined()
 void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool) { return NULL; }
@@ -3670,6 +3710,8 @@ NV_STATUS NV_API_CALL os_dmem_cgroup_try_charge(void *region, NvU64 size, void *
 void NV_API_CALL os_dmem_cgroup_uncharge(void *pool, NvU64 size) {}
 void NV_API_CALL os_dmem_cgroup_pool_state_put(void *pool) {}
 NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low) { return NV_FALSE; }
+NvU32 NV_API_CALL os_dmem_cgroup_evict_protection(void *requester_pool, void *victim_pool, void *root_pool) { return OS_DMEM_EVICT_ALLOWED; }
+void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region) { return NULL; }
 #endif
 
 #if defined(NV_MISC_CGROUP_PRESENT)
