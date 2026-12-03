@@ -599,6 +599,20 @@ cleanup:
     return;
 }
 
+// The charge's pool with a reference of its own, valid after the charge is released.
+void *memacctChargePoolGet(MemoryCharge *pCharge)
+{
+    if (g_memacct.impl != CGROUP_IMPL_OS || pCharge == NULL || pCharge->osPool == NULL)
+        return NULL;
+    return osMemacctPoolGet(pCharge->osPool);
+}
+
+void memacctPoolPut(void *pPool)
+{
+    if (pPool != NULL)
+        osMemacctPoolStatePut(pPool);
+}
+
 void *memacctChargePool(MemoryCharge *pCharge)
 {
     if (g_memacct.impl != CGROUP_IMPL_OS || pCharge == NULL)

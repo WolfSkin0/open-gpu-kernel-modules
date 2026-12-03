@@ -349,6 +349,7 @@ void osCgroupUnregisterRegion(void *region, void *prechargePool, NvU64 precharge
 NV_STATUS osMemacctTryCharge(void *pRegion, NvLength size, void **ppPool, void **limitPool);
 void osMemacctReleaseCharge(void *pool, NvLength size);
 void osMemacctPoolStatePut(void *pool);
+void *osMemacctPoolGet(void *pool);
 void *osCgroupGetFromFd(NvS32 fd);
 void osCgroupPut(void *cgroup);
 void *osCgroupParent(void *cgroup);

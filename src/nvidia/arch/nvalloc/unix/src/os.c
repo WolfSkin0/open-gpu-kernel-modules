@@ -2308,6 +2308,11 @@ void osMemacctReleaseCharge(void *pool, NvLength size)
     os_dmem_cgroup_uncharge(pool, size);
 }
 
+void *osMemacctPoolGet(void *pool)
+{
+    return os_dmem_cgroup_pool_get(pool);
+}
+
 void osMemacctPoolStatePut(void *pool)
 {
     os_dmem_cgroup_pool_state_put(pool);
