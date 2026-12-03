@@ -2368,6 +2368,11 @@ NvBool osVramReclaimCompressed(void)
     return os_vram_reclaim_compressed() != 0;
 }
 
+NvU32 osVramReclaimCompressedPid(void)
+{
+    return os_vram_reclaim_compressed_pid();
+}
+
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)
 {
     NvU32 gpuMode   = gpuGetMode(pGpu);
