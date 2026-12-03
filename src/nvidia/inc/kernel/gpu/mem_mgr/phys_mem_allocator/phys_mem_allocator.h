@@ -575,6 +575,9 @@ PMA_STATS *pmaGetStats(PMA *pPma);
  */
 void pmaGetFreeMemory(PMA *pPma, NvU64 *pBytesFree);
 
+// Re-invoke the stats update callback with the current free frame count (under the PMA lock).
+void pmaRepublishStats(PMA *pPma);
+
 /*!
  * @brief Returns information about the total free FB memory available
  * for localized allocations on the requested uGPU core.
