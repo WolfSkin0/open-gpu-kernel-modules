@@ -3796,3 +3796,16 @@ NvU32 NV_API_CALL os_vram_reclaim_compressed(void)
 {
     return READ_ONCE(nv_vram_reclaim_compressed) != 0;
 }
+
+/*
+ * Testing aid, /sys/module/nvidia/parameters/vram_reclaim_compressed_pid:
+ * with vram_reclaim_compressed set, move compressed objects of this process
+ * only. 0 (default) means every process.
+ */
+static int nv_vram_reclaim_compressed_pid;
+module_param_named(vram_reclaim_compressed_pid, nv_vram_reclaim_compressed_pid, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_compressed_pid(void)
+{
+    return (NvU32)READ_ONCE(nv_vram_reclaim_compressed_pid);
+}

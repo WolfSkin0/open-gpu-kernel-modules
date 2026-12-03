@@ -80,7 +80,7 @@ typedef struct
     NvU64 authTagAddr; // encryption authTag address. Same aperture as unencrypted operand assumed. 16 byte aligned
     NvU64 encryptIvAddr; // IV value that was used for ecryption, requirements are the same as for authTagAddr. Required
 
-    NvU64 srcAliasVA;    // Virtual mode only: base VA of the FB alias to read an FBMEM source through (0: the channel's own)
+    NvU64 srcVirtualVA;  // Virtual mode only: the source is this linear VA range in the channel's VAS (0: use pSrcMemDesc)
 
 } CEUTILS_MEMCOPY_PARAMS;
 

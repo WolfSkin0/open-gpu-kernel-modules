@@ -149,7 +149,7 @@ typedef struct
     NvU64 authTagAddr;
     NvU64 encryptIvAddr;
 
-    NvU64 srcAliasVA;    // Virtual mode only: FB alias base for an FBMEM source (0: pChannel->fbAliasVA)
+    NvBool bSrcVirtual;  // Virtual mode only: srcAddr is a VA in the channel's VAS, used as is
 
 } CHANNEL_PB_INFO;
 

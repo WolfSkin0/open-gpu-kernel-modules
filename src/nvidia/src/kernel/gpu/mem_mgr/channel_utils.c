@@ -1062,11 +1062,13 @@ channelPushMemoryProperties
 
         NV_PUSH_INC_1U(RM_SUBCHANNEL, NVB0B5_SET_SRC_PHYS_MODE, data);
 
-        if (pChannel->bUseVasForCeCopy && srcAddressSpace == ADDR_FBMEM)
+        if (pChannelPbInfo->bSrcVirtual)
         {
-            NvU64 aliasVA = (pChannelPbInfo->srcAliasVA != 0) ? pChannelPbInfo->srcAliasVA : pChannel->fbAliasVA;
-
-            srcAddr = srcAddr + aliasVA - pChannel->startFbOffset;
+            retVal |= DRF_DEF(B0B5, _LAUNCH_DMA, _SRC_TYPE, _VIRTUAL);
+        }
+        else if (pChannel->bUseVasForCeCopy && srcAddressSpace == ADDR_FBMEM)
+        {
+            srcAddr = srcAddr + pChannel->fbAliasVA - pChannel->startFbOffset;
             retVal |= DRF_DEF(B0B5, _LAUNCH_DMA, _SRC_TYPE, _VIRTUAL);
         }
         else
