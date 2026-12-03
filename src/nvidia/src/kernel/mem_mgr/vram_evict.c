@@ -1330,20 +1330,32 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
         // state) come back as whatever the pages held before. Read compressed
         // surfaces through a mapping with their own kind, which decompresses.
         //
+        // RM maps the whole memdesc for a processor copy, so give each slice its own sub-memdesc.
         const NvU64 slice = 2 * VE_MIB;
         NvU64       off;
 
         status = NV_OK;
         for (off = 0; off < size && status == NV_OK; off += slice)
         {
-            TRANSFER_SURFACE src = {0};
-            TRANSFER_SURFACE dst = {0};
+            NvU64              len     = NV_MIN(slice, size - off);
+            MEMORY_DESCRIPTOR *pSubSrc = NULL;
+            MEMORY_DESCRIPTOR *pSubDst = NULL;
+            TRANSFER_SURFACE   src     = {0};
+            TRANSFER_SURFACE   dst     = {0};
 
-            src.pMemDesc = pOld;
-            src.offset   = off;
-            dst.pMemDesc = pNew;
-            dst.offset   = off;
-            status = memmgrMemCopy(pMemoryManager, &dst, &src, NV_MIN(slice, size - off), TRANSFER_FLAGS_NONE);
+            status = memdescCreateSubMem(&pSubSrc, pOld, pGpu, off, len);
+            if (status == NV_OK)
+                status = memdescCreateSubMem(&pSubDst, pNew, pGpu, off, len);
+            if (status == NV_OK)
+            {
+                src.pMemDesc = pSubSrc;
+                dst.pMemDesc = pSubDst;
+                status = memmgrMemCopy(pMemoryManager, &dst, &src, len, TRANSFER_FLAGS_NONE);
+            }
+            if (pSubDst != NULL)
+                memdescDestroy(pSubDst);
+            if (pSubSrc != NULL)
+                memdescDestroy(pSubSrc);
         }
         pV->bDecompressed = NV_TRUE;
     }
