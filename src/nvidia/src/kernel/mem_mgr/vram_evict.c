@@ -138,7 +138,7 @@ typedef struct
 
 #define VE_QUAR_MAX        256
 #define VE_QUAR_CAP_BYTES  (1024ULL * VE_MIB)
-#define VE_QUAR_CANARY     0xC0FFEE5Au
+#define VE_QUAR_CANARY     0xA7A7A7A7u   // the CE memset repeats the low byte
 
 // Video memory released by an eviction, held with a canary (vram_quarantine).
 typedef struct
@@ -1098,6 +1098,12 @@ _veAllocSysmem(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pOld, NvU64 size, RM_ATTR_PAGE_S
 // set, fill it with a canary and hold it so _veQuarantineProcess can report
 // any write that still reaches it. Called with the owner's channels stopped.
 //
+static NvU64
+_veFirstVa(VE_VICTIM *pV)
+{
+    return (pV->numMaps != 0 && pV->maps[0].pDmi != NULL) ? pV->maps[0].pDmi->DmaOffset : 0;
+}
+
 static void
 _veReleaseOld(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pOld)
 {
@@ -1613,8 +1619,8 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
             _veNoteEvicted(pGpu, pCands[i].pMemory, pOwner ? pOwner->ProcID : 0, pCands[i].size);
             freed += pCands[i].size;
             numEvicted++;
-            NV_PRINTF(LEVEL_ERROR, "vramevict: moved %llu MiB of pid %u to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s)\n",
-                      pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0,
+            NV_PRINTF(LEVEL_ERROR, "vramevict: moved %llu MiB of pid %u va 0x%llx to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s)\n",
+                      pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV),
                       (_veNowNs() - t0) / 1000,
                       pV->numMaps, pV->numChannels, pV->pageSize / 1024,
                       pV->tAllocNs / 1000, pV->tQuiesceNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
@@ -2022,6 +2028,69 @@ _veNotePromoted(OBJGPU *pGpu, VE_GPU_STATE *pS, Memory *pMemory, RmClient *pOwne
         _veRechargeAdd(pGpu, pMemory, pOwner->ProcID);
 }
 
+//
+// Debug (vram_quarantine): sample the freshly promoted video memory against
+// the system memory copy it was made from, while the owner is still stopped.
+//
+static void
+_vePromoteVerify(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pSys)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    MEMORY_DESCRIPTOR *pVram = pMemory->pMemDesc;
+    RmClient      *pOwner = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
+    const NvU64    chunk  = 64 * 1024;
+    NvU64          size   = memdescGetSize(pSys);
+    NvU64          step   = (size > 4 * VE_MIB) ? VE_MIB : chunk;
+    NvU32         *pA     = portMemAllocNonPaged(chunk);
+    NvU32         *pB     = portMemAllocNonPaged(chunk);
+    NvU64          off;
+    NvU64          bad = 0;
+    NvU64          firstOff = 0;
+    NvU32          gotV = 0;
+    NvU32          gotS = 0;
+
+    if (pA == NULL || pB == NULL || pVram == NULL || memdescGetAddressSpace(pVram) != ADDR_FBMEM)
+        goto done;
+    for (off = 0; off < size; off += step)
+    {
+        TRANSFER_SURFACE sv = {0};
+        TRANSFER_SURFACE ss = {0};
+        NvU64            len = NV_MIN(chunk, size - off);
+        NvU64            k;
+
+        sv.pMemDesc = pVram;
+        sv.offset   = off;
+        ss.pMemDesc = pSys;
+        ss.offset   = off;
+        if (memmgrMemRead(pMemoryManager, &sv, pA, len, TRANSFER_FLAGS_NONE) != NV_OK ||
+            memmgrMemRead(pMemoryManager, &ss, pB, len, TRANSFER_FLAGS_NONE) != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "vramevict: promote verify: read failed\n");
+            goto done;
+        }
+        for (k = 0; k < len / 4; k++)
+        {
+            if (pA[k] == pB[k])
+                continue;
+            if (bad == 0)
+            {
+                firstOff = off + k * 4;
+                gotV = pA[k];
+                gotS = pB[k];
+            }
+            bad++;
+        }
+    }
+    if (bad != 0)
+        NV_PRINTF(LEVEL_ERROR,
+                  "vramevict: PROMOTE MISMATCH: pid %u %llu KiB: %llu sampled words differ, first at +0x%llx (fb 0x%llx): vram %08x sysmem %08x\n",
+                  pOwner ? pOwner->ProcID : 0, size >> 10, bad, firstOff,
+                  memdescGetPhysAddr(pVram, AT_GPU, firstOff), gotV, gotS);
+done:
+    portMemFree(pA);
+    portMemFree(pB);
+}
+
 static void
 _vePromotePass(NvU32 gpuInstance, void *pArgs)
 {
@@ -2175,8 +2244,8 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
         promoted += pBatch[i].size;
         numPromoted++;
         _veNotePromoted(pGpu, pS, pBatch[i].pMemory, pOwner, pBatch[i].size);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: promoted %llu KiB of pid %u back to VRAM in %llu us (%u mapping(s), %u channel(s); quiesce %llu l2flush %llu copy %llu remap %llu us; runs src %u dst %u)\n",
-                  pBatch[i].size >> 10, pOwner ? pOwner->ProcID : 0, (_veNowNs() - t0) / 1000,
+        NV_PRINTF(LEVEL_ERROR, "vramevict: promoted %llu KiB of pid %u va 0x%llx back to VRAM in %llu us (%u mapping(s), %u channel(s); quiesce %llu l2flush %llu copy %llu remap %llu us; runs src %u dst %u)\n",
+                  pBatch[i].size >> 10, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV), (_veNowNs() - t0) / 1000,
                   pV->numMaps, pV->numChannels, pV->tQuiesceNs / 1000,
                   pV->tFlushNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
                   pV->srcRuns, pV->dstRuns);
@@ -2185,6 +2254,14 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
     // No PTE references the old copies any more; drop their L2 lines once, then free them.
     if (numPromoted != 0)
         kmemsysCacheOp_HAL(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu), NULL, FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE);
+    if (osVramQuarantineSecs() != 0)
+    {
+        for (i = 0; i < numBatch; i++)
+        {
+            if (pBatch[i].pOldSys != NULL)
+                _vePromoteVerify(pGpu, pBatch[i].pMemory, pBatch[i].pOldSys);
+        }
+    }
     for (i = 0; i < numBatch; i++)
     {
         if (pBatch[i].pOldSys != NULL)
@@ -2586,7 +2663,7 @@ _veTrimPass(NvU32 gpuInstance, void *pArgs)
         if (_veEvictOne(pGpu, pCands[i].pMemory, pV, pQ) != NV_OK)
             continue;
         _veNoteEvicted(pGpu, pCands[i].pMemory, pOwner ? pOwner->ProcID : 0, pCands[i].size);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: trimmed %llu KiB of idle pid %u\n", pCands[i].size >> 10, pOwner ? pOwner->ProcID : 0);
+        NV_PRINTF(LEVEL_ERROR, "vramevict: trimmed %llu KiB of idle pid %u va 0x%llx\n", pCands[i].size >> 10, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV));
         trimmed += pCands[i].size;
         numTrimmed++;
     }
