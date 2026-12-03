@@ -44,6 +44,7 @@ NvU64 vidmemEvictForAlloc(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded,
 void vidmemEvictNoteFreed(OBJGPU *pGpu, NvU32 pid, NvU64 size);
 void vidmemEvictForgetMemory(Memory *pMemory);
 void vidmemEvictNoteAlloc(OBJGPU *pGpu);
+void vidmemEvictLogDmaRanges(const char *what, MEMORY_DESCRIPTOR *pMd);
 
 /*!
  * _vidmemQueryAlignment
@@ -488,6 +489,7 @@ vidmemCopyConstruct
     {
         NV_PRINTF(LEVEL_ERROR, "vramevict: dup of a sysmem-resident object (%llu KiB)\n",
                   memdescGetSize(pMemDesc) >> 10);
+        vidmemEvictLogDmaRanges("dup of sysmem copy", pMemDesc);
         status = NV_OK;
         goto done;
     }
@@ -1155,6 +1157,7 @@ vidmemDestruct_IMPL
         // the dup list; the pages go only with the last dup, every dup drops
         // its memdesc reference.
         //
+        vidmemEvictLogDmaRanges(pMemDesc->DupCount == 0 ? "destruct last dup, freeing sysmem copy" : "destruct dup, sysmem copy kept", pMemDesc);
         if (pMemDesc->DupCount == 0)
         {
             RmClient *pOwnerClient = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);

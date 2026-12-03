@@ -924,6 +924,40 @@ _veRestoreOne(OBJGPU *pGpu, VE_MAP *pMap, MEMORY_DESCRIPTOR *pOldSub,
     return NV_TRUE;
 }
 
+//
+// Debug: log the GPU-visible (IOMMU) address runs of a system memory copy, so
+// an IO_PAGE_FAULT address can be matched against our allocations.
+//
+void
+vidmemEvictLogDmaRanges(const char *what, MEMORY_DESCRIPTOR *pMd)
+{
+    NvU64 size = memdescGetSize(pMd);
+    NvU64 start;
+    NvU64 prev;
+    NvU64 off;
+    NvU32 runs = 0;
+    char  buf[400];
+    NvU32 len = 0;
+
+    buf[0] = '\0';
+    start = prev = memdescGetPhysAddr(pMd, AT_GPU, 0);
+    for (off = RM_PAGE_SIZE; off <= size; off += RM_PAGE_SIZE)
+    {
+        NvU64 cur = (off < size) ? memdescGetPhysAddr(pMd, AT_GPU, off) : 0;
+
+        if (off == size || cur != prev + RM_PAGE_SIZE)
+        {
+            if (runs < 12 && len < sizeof(buf) - 48)
+                len += nvDbgSnprintf(buf + len, sizeof(buf) - len, " %llx+%llx", start, prev + RM_PAGE_SIZE - start);
+            runs++;
+            start = cur;
+        }
+        prev = cur;
+    }
+    NV_PRINTF(LEVEL_ERROR, "vramevict-dbg: %s memdesc %p size %llu KiB refs %u dups %u runs %u:%s%s\n",
+              what, pMd, size >> 10, pMd->RefCount, pMd->DupCount, runs, buf, runs > 12 ? " ..." : "");
+}
+
 static NvU32
 _veCountRuns(MEMORY_DESCRIPTOR *pMd)
 {
@@ -1037,6 +1071,7 @@ _veAllocSysmem(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pOld, NvU64 size, RM_ATTR_PAGE_S
         memdescDestroy(pNew);
         return status;
     }
+    vidmemEvictLogDmaRanges("alloc sysmem copy", pNew);
     *ppNew = pNew;
     return NV_OK;
 }
@@ -1190,6 +1225,7 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
     return NV_OK;
 
 fail_free:
+    vidmemEvictLogDmaRanges("free sysmem copy (eviction failed)", pNew);
     memdescFree(pNew);
     memdescDestroy(pNew);
     return status;
@@ -1946,6 +1982,7 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
     {
         if (pBatch[i].pOldSys != NULL)
         {
+            vidmemEvictLogDmaRanges("free sysmem copy (promoted)", pBatch[i].pOldSys);
             memdescFree(pBatch[i].pOldSys);
             memdescDestroy(pBatch[i].pOldSys);
         }
@@ -1997,8 +2034,21 @@ _vePromoteTick(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pEvent)
 
     if (!pS->bRootPoolCaptured)
     {
+        KernelFifo      *pKernelFifo = GPU_GET_KERNEL_FIFO(pGpu);
+        CHANNEL_ITERATOR it;
+        KernelChannel   *pKC = NULL;
+
         pS->bRootPoolCaptured = NV_TRUE;
         memacctCaptureRootPool(pGpu->gpuId);
+
+        kfifoGetChannelIterator(pGpu, pKernelFifo, &it, INVALID_RUNLIST_ID);
+        while (kfifoGetNextKernelChannel(pGpu, pKernelFifo, &it, &pKC) == NV_OK)
+        {
+            if (pKC != NULL && _veClientIsKernel(RES_GET_CLIENT(pKC)))
+                NV_PRINTF(LEVEL_ERROR, "vramevict-dbg: kernel channel tag 0x%08x pid %u client 0x%x gsp %d uvm %d\n",
+                          kchannelGetDebugTag(pKC), pKC->ProcessID, RES_GET_CLIENT_HANDLE(pKC),
+                          pKC->bGspOwned, pKC->bUvmOwned);
+        }
     }
 
     _veSampleActivity(pGpu, pS, now);
@@ -2625,6 +2675,7 @@ vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject)
     if (status == NV_OK)
     {
         kmemsysCacheOp_HAL(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu), NULL, FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE);
+        vidmemEvictLogDmaRanges("free sysmem copy (promoted on demand)", pOldSys);
         memdescFree(pOldSys);
         memdescDestroy(pOldSys);
         pOwner = dynamicCast(pRsClient, RmClient);
