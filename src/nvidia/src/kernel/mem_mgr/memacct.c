@@ -168,6 +168,25 @@ void memacctIncrementChargeRefCount(MemoryCharge *pCharge)
     pCharge->refCount++;
 }
 
+//
+// Log once per process when an allocation cannot be charged (diagnostic for
+// uncharged objects seen in min-protected cgroups).
+//
+static void memacctNoteUncharged(NvU32 pid, const char *reason)
+{
+    static NvU32 recent[16];
+    static NvU32 next;
+    NvU32 i;
+
+    for (i = 0; i < 16; i++)
+    {
+        if (recent[i] == pid)
+            return;
+    }
+    recent[next++ % 16] = pid;
+    NV_PRINTF(LEVEL_ERROR, "memacct: allocation by pid %u not charged: %s\n", pid, reason);
+}
+
 NV_STATUS memacctTryCharge(RmClient *pRmClient, NvU32 gpuId, NvLength size, MemoryCharge **ppCharge)
 {
     NV_STATUS status;
@@ -181,6 +200,7 @@ NV_STATUS memacctTryCharge(RmClient *pRmClient, NvU32 gpuId, NvLength size, Memo
     if (cligrp == NULL)
     {
         NV_PRINTF(LEVEL_INFO, "no cgroup found for pid %d\n", pRmClient->ProcID);
+        memacctNoteUncharged(pRmClient->ProcID, pRmClient->pOsPidInfo ? "no cgroup for pid (pidInfo set)" : "no cgroup for pid (no pidInfo)");
         return NV_OK;
     }
 
@@ -202,6 +222,7 @@ NV_STATUS memacctTryCharge(RmClient *pRmClient, NvU32 gpuId, NvLength size, Memo
     {
         portSyncMutexRelease(g_memacct.mutex);
         NV_PRINTF(LEVEL_INFO, "region %x not found\n", gpuId);
+        memacctNoteUncharged(pRmClient->ProcID, "no memacct region for GPU");
         portMemFree(*ppCharge);
         *ppCharge = NULL;
         return NV_OK;
