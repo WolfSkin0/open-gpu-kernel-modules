@@ -65,6 +65,8 @@ typedef struct
 {
     Memory       *pMemory;
     MemoryCharge *pProtCharge;
+    void         *pProtPool;      // referenced; valid after pProtCharge is released
+    NvBool        bProtCharged;
     NvBool        bActive;
     NvU64   size;
     NvBool  bDeferredLow;
@@ -318,6 +320,22 @@ static NvBool _vePidActive(VE_GPU_STATE *pS, NvU32 pid, NvU64 now);
 // host: Xwayland in KWin's (min-protected) service cgroup had uncharged objects
 // and was trimmed.
 //
+//
+// Same rule for a candidate whose charge was turned into a referenced pool
+// before the pass started evicting. Evicting an object releases its charge,
+// and other candidates of the same client may have borrowed that charge, so
+// the pass must not dereference charges once it has evicted anything.
+//
+static MEMACCT_EVICT_PROT
+_veProtectionPool(OBJGPU *pGpu, void *pReqPool, VE_CAND *pCand)
+{
+    if (memacctActiveImplementation() != CGROUP_IMPL_OS || (pCand->bProtCharged && pCand->pProtPool == NULL))
+        return MEMACCT_EVICT_ALLOWED;
+    if (pCand->pProtPool == NULL)
+        return MEMACCT_EVICT_MIN;
+    return memacctEvictProtectionPools(pGpu->gpuId, pReqPool, pCand->pProtPool);
+}
+
 static MEMACCT_EVICT_PROT
 _veProtection(void *pReqPool, MemoryCharge *pCharge)
 {
@@ -1354,6 +1372,17 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
         }
     }
 
+    //
+    // Pin each candidate's protection pool before anything is evicted: from
+    // here on charges may be released (and freed) under the candidates.
+    //
+    for (i = 0; i < numCands; i++)
+    {
+        pCands[i].bProtCharged = (pCands[i].pProtCharge != NULL);
+        pCands[i].pProtPool    = memacctChargePoolGet(pCands[i].pProtCharge);
+        pCands[i].pProtCharge  = NULL;
+    }
+
     for (i = 1; i < numCands; i++)
     {
         VE_CAND c = pCands[i];
@@ -1390,7 +1419,7 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
             continue;
 
         pOwner = dynamicCast(RES_GET_CLIENT(pCands[i].pMemory), RmClient);
-        prot = _veProtection(pReqPool, pCands[i].pProtCharge);
+        prot = _veProtectionPool(pGpu, pReqPool, &pCands[i]);
         if (prot == MEMACCT_EVICT_MIN)
         {
             numProtMin++;
@@ -1411,7 +1440,7 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
         //
         if (pCands[i].bActive && !bReqKernel && pReqPool != NULL &&
             memacctActiveImplementation() == CGROUP_IMPL_OS &&
-            memacctEvictProtectionPools(pGpu->gpuId, memacctChargePool(pCands[i].pProtCharge), pReqPool) == MEMACCT_EVICT_ALLOWED)
+            memacctEvictProtectionPools(pGpu->gpuId, pCands[i].pProtPool, pReqPool) == MEMACCT_EVICT_ALLOWED)
         {
             numActive++;
             pCands[i].pMemory = NULL;
@@ -1457,6 +1486,8 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
     }
 
 done:
+    for (i = 0; pCands != NULL && i < numCands; i++)
+        memacctPoolPut(pCands[i].pProtPool);
     if (pQ != NULL)
         _veQuiesceRelease(pGpu, pQ);
     NV_PRINTF(LEVEL_ERROR, "vramevict: request %llu KiB from pid %u%s: %u candidate(s), %u evicted, %u skipped, %u min-protected, %u low-protected, %u active, %llu MiB freed; quiesce %u rpc(s) %llu us\n",
