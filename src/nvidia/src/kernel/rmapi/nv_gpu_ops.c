@@ -146,6 +146,7 @@
 #include "gpu/gpu_fabric_probe.h"
 #include <kernel/gpu/mmu/vidmem_access_bit_buffer.h>
 #include <class/clc763.h>
+#include "mem_mgr/video_mem.h"
 
 #define NV_GPU_OPS_NUM_GPFIFO_ENTRIES_DEFAULT 1024
 #define NV_GPU_SMALL_PAGESIZE (4 * 1024)
@@ -4965,6 +4966,18 @@ NV_STATUS nvGpuOpsGetExternalAllocPtesOrPhysAddrs(struct gpuAddressSpace *vaSpac
                                                 isBar1P2PSupported,
                                                 peerId,
                                                 pGpuExternalMappingInfo);
+    }
+
+    //
+    // Device-P2P consumers treat these addresses as offsets into the GPU's BAR1.
+    // A VideoMemory object whose backing was moved to system memory has none.
+    //
+    if (pGpuExternalPhysAddrInfo != NULL && status == NV_OK &&
+        dynamicCast(pMemory, VideoMemory) != NULL &&
+        memdescGetAddressSpace(pAdjustedMemDesc) != ADDR_FBMEM)
+    {
+        status = NV_ERR_NOT_SUPPORTED;
+        goto freeGpaMemdesc;
     }
 
     if (pGpuExternalPhysAddrInfo != NULL)
