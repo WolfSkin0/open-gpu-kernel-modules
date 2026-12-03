@@ -107,6 +107,10 @@ typedef struct
 #define VE_PROMOTE_MAX_OBJECTS   64
 #define VE_MAX_TRACKED_CHANNELS  256
 #define VE_MAX_TRACKED_PIDS      64
+// Trim leaves a process alone this long after any of its memory was promoted
+// back (VidMm's resume protection), so a process that wakes up periodically
+// does not ping-pong between trim and promotion.
+#define VE_TRIM_RESUME_PROTECT_NS (120ULL * VE_SEC_NS)
 
 typedef struct
 {
@@ -123,6 +127,12 @@ typedef struct
     NvU32 pid;
     NvU64 bytes;
 } VE_PID_EVICTED;
+
+typedef struct
+{
+    NvU32 pid;
+    NvU64 lastNs;
+} VE_PID_RESUMED;
 
 typedef struct
 {
@@ -143,6 +153,7 @@ typedef struct
     VE_CHAN_ACT    chans[VE_MAX_TRACKED_CHANNELS];
     NvU32          numPids;
     VE_PID_EVICTED pids[VE_MAX_TRACKED_PIDS];
+    VE_PID_RESUMED resumed[VE_MAX_TRACKED_PIDS];
 } VE_GPU_STATE;
 
 static VE_GPU_STATE s_veState[NV_MAX_DEVICES];
@@ -1778,8 +1789,43 @@ fail_pma:
 }
 
 static void
+_veNoteResumed(VE_GPU_STATE *pS, NvU32 pid, NvU64 now)
+{
+    NvU32 i;
+    NvU32 oldest = 0;
+
+    for (i = 0; i < VE_MAX_TRACKED_PIDS; i++)
+    {
+        if (pS->resumed[i].pid == pid)
+        {
+            pS->resumed[i].lastNs = now;
+            return;
+        }
+        if (pS->resumed[i].lastNs < pS->resumed[oldest].lastNs)
+            oldest = i;
+    }
+    pS->resumed[oldest].pid    = pid;
+    pS->resumed[oldest].lastNs = now;
+}
+
+static NvBool
+_veRecentlyResumed(VE_GPU_STATE *pS, NvU32 pid, NvU64 now)
+{
+    NvU32 i;
+
+    for (i = 0; i < VE_MAX_TRACKED_PIDS; i++)
+    {
+        if (pS->resumed[i].pid == pid && pS->resumed[i].lastNs != 0)
+            return now - pS->resumed[i].lastNs < VE_TRIM_RESUME_PROTECT_NS;
+    }
+    return NV_FALSE;
+}
+
+static void
 _veNotePromoted(OBJGPU *pGpu, VE_GPU_STATE *pS, Memory *pMemory, RmClient *pOwner, NvU64 size)
 {
+    if (pOwner != NULL)
+        _veNoteResumed(pS, pOwner->ProcID, _veNowNs());
     pS->evictedBytes -= NV_MIN(pS->evictedBytes, size);
     _vePidAdjust(pS, pOwner ? pOwner->ProcID : 0, size, NV_FALSE);
     if (pOwner != NULL && pMemory->pCharge == NULL &&
@@ -2269,7 +2315,7 @@ _veTrimPass(NvU32 gpuInstance, void *pArgs)
         if (_veClientIsKernel(pRsClient) || _veClientHasThirdPartyP2P(pRsClient))
             continue;
         idle = _vePidIdleNs(pS, pRmClient->ProcID, now);
-        if (idle < 15ULL * VE_SEC_NS)
+        if (idle < 15ULL * VE_SEC_NS || _veRecentlyResumed(pS, pRmClient->ProcID, now))
             continue;
 
         it = clientRefIter(pRsClient, NULL, classId(VideoMemory), RS_ITERATE_DESCENDANTS, NV_TRUE);
