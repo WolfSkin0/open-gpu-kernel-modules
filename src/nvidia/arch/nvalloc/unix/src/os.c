@@ -2348,6 +2348,16 @@ void *osMemacctGetCurrentPool(void *pRegion)
     return os_dmem_cgroup_get_current_pool(pRegion);
 }
 
+NvBool osVramReclaimEnabled(void)
+{
+    return os_vram_reclaim_enabled() != 0;
+}
+
+void osVramDebugDumpStack(void)
+{
+    os_vram_debug_dump_stack();
+}
+
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)
 {
     NvU32 gpuMode   = gpuGetMode(pGpu);

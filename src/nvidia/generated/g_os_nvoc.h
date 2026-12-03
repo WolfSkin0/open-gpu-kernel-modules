@@ -355,6 +355,8 @@ void *osCgroupParent(void *cgroup);
 NvBool osCgroupCanEvict(void *limitPool, void *testPool);
 NvU32 osCgroupEvictProtection(void *requesterPool, void *victimPool, void *rootPool);
 void *osMemacctGetCurrentPool(void *pRegion);
+NvBool osVramReclaimEnabled(void);
+void osVramDebugDumpStack(void);
 
 NV_STATUS  NV_FORCERESULTCHECK osAcquireRmSema(void *);
 NV_STATUS  NV_FORCERESULTCHECK osCondAcquireRmSema(void *);
