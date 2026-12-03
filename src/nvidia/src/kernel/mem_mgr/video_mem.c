@@ -488,7 +488,7 @@ vidmemCopyConstruct
         }
         else
         {
-            return status;
+            goto done;
         }
     }
 
@@ -503,14 +503,16 @@ vidmemCopyConstruct
                 MEMORY_DESCRIPTOR *pSrcMemDesc = pMemorySrc->pMemDesc;
                 status = heapReference(pGpu, pSrcMemDesc->pHeap, pMemorySrc->HeapOwner,
                                        pSrcMemDesc);
-                NV_ASSERT_OK_OR_RETURN(status);
+                NV_ASSERT_OK_OR_GOTO(status, status, done);
             }
             break;
         default:
-            NV_ASSERT_OR_RETURN(0, NV_ERR_INVALID_ARGUMENT);
-            break;
+            NV_ASSERT(0);
+            status = NV_ERR_INVALID_ARGUMENT;
+            goto done;
     }
 
+done:
     // copy and reference any memory accounting charges
     if (status == NV_OK)
     {
