@@ -988,6 +988,8 @@ memmgrStateLoad_IMPL
 }
 
 void vidmemEvictTeardown(OBJGPU *pGpu);
+void vidmemEvictSuspend(OBJGPU *pGpu);
+void vidmemEvictResume(OBJGPU *pGpu);
 NvU64 vidmemEvictBudgetBonus(OBJGPU *pGpu);
 
 NV_STATUS
@@ -999,7 +1001,15 @@ memmgrStatePreUnload_IMPL
 )
 {
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
-    vidmemEvictTeardown(pGpu);
+    //
+    // Suspend/hibernate (state preserved): evicted objects stay in system
+    // memory and keep their bookkeeping; only the timer stops. Real unload:
+    // full teardown.
+    //
+    if (flags & GPU_STATE_FLAGS_PRESERVING)
+        vidmemEvictSuspend(pGpu);
+    else
+        vidmemEvictTeardown(pGpu);
     NV_ASSERT((flags & GPU_STATE_FLAGS_PRESERVING) || !_memmgrIsZbcSurfaceReferenced(pGpu, pMemoryManager));
 
     if ((flags & GPU_STATE_FLAGS_PRESERVING))
@@ -4104,6 +4114,9 @@ memmgrStatePostLoad_IMPL
             return NV_ERR_INVALID_ARGUMENT;
         }
     }
+    if (flags & GPU_STATE_FLAGS_PRESERVING)
+        vidmemEvictResume(pGpu);
+
     return NV_OK;
 }
 
