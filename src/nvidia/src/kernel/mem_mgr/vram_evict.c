@@ -330,6 +330,7 @@ vidmemEvictForgetMemory(Memory *pMemory)
 
 static void _veArmPromotion(OBJGPU *pGpu);
 static NvBool _vePidActive(VE_GPU_STATE *pS, NvU32 pid, NvU64 now);
+static void _veCompareCopies(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pVram, MEMORY_DESCRIPTOR *pSys, const char *what);
 
 //
 // Third-party P2P (CUDA RDMA / GPUDirect) registrations cache pMemory->pMemDesc
@@ -1327,6 +1328,8 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
         NV_PRINTF(LEVEL_ERROR, "vramevict: copy of %llu MiB failed: 0x%x\n", size / VE_MIB, status);
         goto fail_free;
     }
+    if (osVramQuarantineSecs() != 0)
+        _veCompareCopies(pGpu, pMemory, pOld, pNew, "EVICT");
 
     for (i = 0; i < pV->numMaps; i++)
     {
@@ -2033,10 +2036,9 @@ _veNotePromoted(OBJGPU *pGpu, VE_GPU_STATE *pS, Memory *pMemory, RmClient *pOwne
 // the system memory copy it was made from, while the owner is still stopped.
 //
 static void
-_vePromoteVerify(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pSys)
+_veCompareCopies(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pVram, MEMORY_DESCRIPTOR *pSys, const char *what)
 {
     MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
-    MEMORY_DESCRIPTOR *pVram = pMemory->pMemDesc;
     RmClient      *pOwner = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
     const NvU64    chunk  = 64 * 1024;
     NvU64          size   = memdescGetSize(pSys);
@@ -2065,7 +2067,7 @@ _vePromoteVerify(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pSys)
         if (memmgrMemRead(pMemoryManager, &sv, pA, len, TRANSFER_FLAGS_NONE) != NV_OK ||
             memmgrMemRead(pMemoryManager, &ss, pB, len, TRANSFER_FLAGS_NONE) != NV_OK)
         {
-            NV_PRINTF(LEVEL_ERROR, "vramevict: promote verify: read failed\n");
+            NV_PRINTF(LEVEL_ERROR, "vramevict: %s verify: read failed\n", what);
             goto done;
         }
         for (k = 0; k < len / 4; k++)
@@ -2083,8 +2085,8 @@ _vePromoteVerify(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pSys)
     }
     if (bad != 0)
         NV_PRINTF(LEVEL_ERROR,
-                  "vramevict: PROMOTE MISMATCH: pid %u %llu KiB: %llu sampled words differ, first at +0x%llx (fb 0x%llx): vram %08x sysmem %08x\n",
-                  pOwner ? pOwner->ProcID : 0, size >> 10, bad, firstOff,
+                  "vramevict: %s MISMATCH: pid %u %llu KiB: %llu sampled words differ, first at +0x%llx (fb 0x%llx): vram %08x sysmem %08x\n",
+                  what, pOwner ? pOwner->ProcID : 0, size >> 10, bad, firstOff,
                   memdescGetPhysAddr(pVram, AT_GPU, firstOff), gotV, gotS);
 done:
     portMemFree(pA);
@@ -2259,7 +2261,7 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
         for (i = 0; i < numBatch; i++)
         {
             if (pBatch[i].pOldSys != NULL)
-                _vePromoteVerify(pGpu, pBatch[i].pMemory, pBatch[i].pOldSys);
+                _veCompareCopies(pGpu, pBatch[i].pMemory, pBatch[i].pMemory->pMemDesc, pBatch[i].pOldSys, "PROMOTE");
         }
     }
     for (i = 0; i < numBatch; i++)
