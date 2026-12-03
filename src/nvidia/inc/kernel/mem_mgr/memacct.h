@@ -39,6 +39,20 @@ NV_STATUS memacctTryCharge(RmClient *pRmClient, NvU32 gpuId, NvLength size, Memo
 void memacctIncrementChargeRefCount(MemoryCharge *pCharge);
 void memacctReleaseCharge(MemoryCharge *pCharge);
 
+typedef enum
+{
+    MEMACCT_EVICT_ALLOWED = 0,
+    MEMACCT_EVICT_LOW     = 1,
+    MEMACCT_EVICT_MIN     = 2,
+} MEMACCT_EVICT_PROT;
+
+void *memacctChargePool(MemoryCharge *pCharge);
+void *memacctGetRequesterPool(NvU32 gpuId);
+void memacctPutRequesterPool(void *pPool);
+MEMACCT_EVICT_PROT memacctEvictProtection(void *pReqPool, MemoryCharge *pVictimCharge);
+MEMACCT_EVICT_PROT memacctEvictProtectionPools(NvU32 gpuId, void *pReqPool, void *pVictimPool);
+void memacctCaptureRootPool(NvU32 gpuId);
+
 NV_STATUS memacctSetLimits(ClientGroupID cligrp, NvU32 gpuId, NvLength softlimit, NvLength hardlimit);
 NV_STATUS memacctGetLimits(ClientGroupID cligrp, NvU32 gpuId, NvLength *pSoftLimit, NvLength *pHardLimit, NvLength *pCurrent);
 

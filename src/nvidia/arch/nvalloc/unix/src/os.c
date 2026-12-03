@@ -2338,6 +2338,16 @@ NvBool osCgroupCanEvict(void *limitPool, void *testPool)
     return os_dmem_cgroup_state_evict_valuable(limitPool, testPool, NV_TRUE, NULL);
 }
 
+NvU32 osCgroupEvictProtection(void *requesterPool, void *victimPool, void *rootPool)
+{
+    return os_dmem_cgroup_evict_protection(requesterPool, victimPool, rootPool);
+}
+
+void *osMemacctGetCurrentPool(void *pRegion)
+{
+    return os_dmem_cgroup_get_current_pool(pRegion);
+}
+
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)
 {
     NvU32 gpuMode   = gpuGetMode(pGpu);

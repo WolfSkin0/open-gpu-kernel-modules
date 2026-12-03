@@ -43,6 +43,7 @@ typedef struct GpuRegion
         void *region;
         void *prechargePool;
         NvU64 precharge;
+        void *rootPool;
     } os;
 } GpuRegion;
 
@@ -513,6 +514,7 @@ cleanup:
 
 void memacctRemoveGpu(OBJGPU *pGpu)
 {
+    void *rootPool = NULL;
     void *osRegion = NULL;
     void *prechargePool = NULL;
     NvU64 precharge = 0;
@@ -544,6 +546,7 @@ void memacctRemoveGpu(OBJGPU *pGpu)
         osRegion = pRegion->os.region;
         precharge = pRegion->os.precharge;
         prechargePool = pRegion->os.prechargePool;
+        rootPool = pRegion->os.rootPool;
     }
     else
     {
@@ -564,10 +567,104 @@ cleanup:
         portSyncMutexRelease(g_memacct.mutex);
     }
 
+    if (rootPool != NULL)
+        osMemacctReleaseCharge(rootPool, 0);
+
     if (osRegion)
     {
         osCgroupUnregisterRegion(osRegion, prechargePool, precharge);
     }
 
     return;
+}
+
+void *memacctChargePool(MemoryCharge *pCharge)
+{
+    if (g_memacct.impl != CGROUP_IMPL_OS || pCharge == NULL)
+        return NULL;
+    return pCharge->osPool;
+}
+
+void *memacctGetRequesterPool(NvU32 gpuId)
+{
+    GpuRegion *pRegion;
+    void *osRegion;
+
+    if (g_memacct.impl != CGROUP_IMPL_OS)
+        return NULL;
+
+    portSyncMutexAcquire(g_memacct.mutex);
+    pRegion = mapFind(&g_memacct.GpuRegionMap, gpuId);
+    osRegion = (pRegion != NULL) ? pRegion->os.region : NULL;
+    portSyncMutexRelease(g_memacct.mutex);
+
+    return (osRegion != NULL) ? osMemacctGetCurrentPool(osRegion) : NULL;
+}
+
+void memacctPutRequesterPool(void *pPool)
+{
+    if (pPool != NULL)
+        osMemacctReleaseCharge(pPool, 0);
+}
+
+//
+// Remember the root cgroup's pool for a region. Must be called from a kernel
+// thread (always in the root cgroup), e.g. the per-GPU work queue.
+//
+void memacctCaptureRootPool(NvU32 gpuId)
+{
+    GpuRegion *pRegion;
+    void *osRegion;
+    void *pool;
+
+    if (g_memacct.impl != CGROUP_IMPL_OS)
+        return;
+
+    portSyncMutexAcquire(g_memacct.mutex);
+    pRegion = mapFind(&g_memacct.GpuRegionMap, gpuId);
+    osRegion = (pRegion != NULL && pRegion->os.rootPool == NULL) ? pRegion->os.region : NULL;
+    portSyncMutexRelease(g_memacct.mutex);
+    if (osRegion == NULL)
+        return;
+
+    pool = osMemacctGetCurrentPool(osRegion);
+    if (pool == NULL)
+        return;
+
+    portSyncMutexAcquire(g_memacct.mutex);
+    pRegion = mapFind(&g_memacct.GpuRegionMap, gpuId);
+    if (pRegion != NULL && pRegion->os.rootPool == NULL)
+    {
+        pRegion->os.rootPool = pool;
+        pool = NULL;
+    }
+    portSyncMutexRelease(g_memacct.mutex);
+    if (pool != NULL)
+        osMemacctReleaseCharge(pool, 0);
+}
+
+static void *memacctRootPool(NvU32 gpuId)
+{
+    GpuRegion *pRegion;
+    void *pool;
+
+    portSyncMutexAcquire(g_memacct.mutex);
+    pRegion = mapFind(&g_memacct.GpuRegionMap, gpuId);
+    pool = (pRegion != NULL) ? pRegion->os.rootPool : NULL;
+    portSyncMutexRelease(g_memacct.mutex);
+    return pool;
+}
+
+MEMACCT_EVICT_PROT memacctEvictProtectionPools(NvU32 gpuId, void *pReqPool, void *pVictimPool)
+{
+    if (g_memacct.impl != CGROUP_IMPL_OS || pVictimPool == NULL)
+        return MEMACCT_EVICT_ALLOWED;
+    return (MEMACCT_EVICT_PROT)osCgroupEvictProtection(pReqPool, pVictimPool, memacctRootPool(gpuId));
+}
+
+MEMACCT_EVICT_PROT memacctEvictProtection(void *pReqPool, MemoryCharge *pVictimCharge)
+{
+    if (g_memacct.impl != CGROUP_IMPL_OS || pVictimCharge == NULL || pVictimCharge->osPool == NULL)
+        return MEMACCT_EVICT_ALLOWED;
+    return memacctEvictProtectionPools(pVictimCharge->gpuId, pReqPool, pVictimCharge->osPool);
 }

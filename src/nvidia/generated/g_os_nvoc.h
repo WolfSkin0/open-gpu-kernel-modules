@@ -353,6 +353,8 @@ void *osCgroupGetFromFd(NvS32 fd);
 void osCgroupPut(void *cgroup);
 void *osCgroupParent(void *cgroup);
 NvBool osCgroupCanEvict(void *limitPool, void *testPool);
+NvU32 osCgroupEvictProtection(void *requesterPool, void *victimPool, void *rootPool);
+void *osMemacctGetCurrentPool(void *pRegion);
 
 NV_STATUS  NV_FORCERESULTCHECK osAcquireRmSema(void *);
 NV_STATUS  NV_FORCERESULTCHECK osCondAcquireRmSema(void *);

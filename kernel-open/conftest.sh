@@ -5537,6 +5537,20 @@ compile_test() {
             compile_check_conftest "$CODE" "NV_DMEM_CGROUP_PRESENT" "" "types"
         ;;
 
+        dmem_cgroup_get_common_ancestor)
+            #
+            # Check for dmem_cgroup_get_common_ancestor(), added in v7.3
+            #
+            CODE="
+            #include <linux/cgroup_dmem.h>
+            struct dmem_cgroup_pool_state *conftest_dmem_cgroup_get_common_ancestor(
+                struct dmem_cgroup_pool_state *a, struct dmem_cgroup_pool_state *b) {
+                return dmem_cgroup_get_common_ancestor(a, b);
+            }"
+
+            compile_check_conftest "$CODE" "NV_DMEM_CGROUP_GET_COMMON_ANCESTOR_PRESENT" "" "types"
+        ;;
+
         dmem_cgroup_register_region_has_init_arg)
             #
             # Determine if dmem_cgroup_register_region() takes a
