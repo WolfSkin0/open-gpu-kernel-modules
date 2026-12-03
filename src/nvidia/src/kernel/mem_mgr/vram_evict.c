@@ -136,6 +136,24 @@ typedef struct
     NvU64 lastNs;
 } VE_PID_RESUMED;
 
+#define VE_QUAR_MAX        256
+#define VE_QUAR_CAP_BYTES  (1024ULL * VE_MIB)
+#define VE_QUAR_CANARY     0xC0FFEE5Au
+
+// Video memory released by an eviction, held with a canary (vram_quarantine).
+typedef struct
+{
+    MEMORY_DESCRIPTOR *pMd;
+    Heap              *pHeap;
+    NvHandle           hClient;
+    NvHandle           hParent;
+    NvU32              owner;
+    NvU32              pid;
+    NvU32              kind;
+    NvU64              size;
+    NvU64              tNs;
+} VE_QUAR;
+
 typedef struct
 {
     TMR_EVENT     *pTmrEvent;
@@ -156,6 +174,11 @@ typedef struct
     NvU32          numPids;
     VE_PID_EVICTED pids[VE_MAX_TRACKED_PIDS];
     VE_PID_RESUMED resumed[VE_MAX_TRACKED_PIDS];
+    NvU32          numQuar;
+    NvU64          quarBytes;
+    NvU64          quarChecked;
+    NvU64          quarHits;
+    VE_QUAR        quar[VE_QUAR_MAX];
 } VE_GPU_STATE;
 
 static VE_GPU_STATE s_veState[NV_MAX_DEVICES];
@@ -1070,6 +1093,143 @@ _veAllocSysmem(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pOld, NvU64 size, RM_ATTR_PAGE_S
     return NV_OK;
 }
 
+//
+// Free the video memory an eviction moved away from, or, with vram_quarantine
+// set, fill it with a canary and hold it so _veQuarantineProcess can report
+// any write that still reaches it. Called with the owner's channels stopped.
+//
+static void
+_veReleaseOld(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pOld)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    VE_GPU_STATE  *pS   = &s_veState[pGpu->gpuInstance];
+    NvU64          size = memdescGetSize(pOld);
+
+    if (osVramQuarantineSecs() != 0 && pS->numQuar < VE_QUAR_MAX &&
+        pS->quarBytes + size <= VE_QUAR_CAP_BYTES && size <= 0xFFFFFFFFULL)
+    {
+        TRANSFER_SURFACE surf = {0};
+        NvU32            kind = memdescGetPteKind(pOld);
+
+        // The pages are ours now: use the uncompressed kind so the copy engine fills them.
+        memdescSetPteKind(pOld, memmgrGetUncompressedKind_HAL(pGpu, pMemoryManager, kind, NV_FALSE));
+        surf.pMemDesc = pOld;
+        if (memmgrMemSet(pMemoryManager, &surf, VE_QUAR_CANARY, (NvU32)size, TRANSFER_FLAGS_PREFER_CE) == NV_OK)
+        {
+            RmClient *pOwner = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
+            VE_QUAR  *pQr    = &pS->quar[pS->numQuar++];
+
+            pQr->pMd     = pOld;
+            pQr->pHeap   = pOld->pHeap;
+            pQr->hClient = RES_GET_CLIENT_HANDLE(pMemory);
+            pQr->hParent = RES_GET_PARENT_HANDLE(pMemory);
+            pQr->owner   = pMemory->HeapOwner;
+            pQr->pid     = (pOwner != NULL) ? pOwner->ProcID : 0;
+            pQr->kind    = kind;
+            pQr->size    = size;
+            pQr->tNs     = _veNowNs();
+            pS->quarBytes += size;
+            return;
+        }
+    }
+
+    NV_ASSERT_OK(memmgrFree(pGpu, pMemoryManager, pOld->pHeap,
+                            RES_GET_CLIENT_HANDLE(pMemory), RES_GET_PARENT_HANDLE(pMemory),
+                            0, pMemory->HeapOwner, pOld));
+}
+
+static void
+_veQuarantineCheck(OBJGPU *pGpu, VE_GPU_STATE *pS, VE_QUAR *pQr, NvU64 now)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    const NvU64    chunk = 64 * 1024;
+    NvU64          step  = (pQr->size > 4 * VE_MIB) ? VE_MIB : chunk;
+    NvU32         *pBuf  = portMemAllocNonPaged(chunk);
+    NvU64          off;
+    NvU64          bad = 0;
+    NvU64          firstOff = 0;
+    NvU32          first[4] = {0};
+
+    if (pBuf == NULL)
+        return;
+    pS->quarChecked++;
+    for (off = 0; off < pQr->size; off += step)
+    {
+        TRANSFER_SURFACE surf = {0};
+        NvU64            len  = NV_MIN(chunk, pQr->size - off);
+        NvU64            k;
+
+        surf.pMemDesc = pQr->pMd;
+        surf.offset   = off;
+        if (memmgrMemRead(pMemoryManager, &surf, pBuf, len, TRANSFER_FLAGS_NONE) != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "vramevict: quarantine: read of %llu KiB of pid %u failed\n", pQr->size >> 10, pQr->pid);
+            break;
+        }
+        for (k = 0; k < len / 4; k++)
+        {
+            if (pBuf[k] == VE_QUAR_CANARY)
+                continue;
+            if (bad == 0)
+            {
+                NvU32 w;
+
+                firstOff = off + k * 4;
+                for (w = 0; w < 4 && k + w < len / 4; w++)
+                    first[w] = pBuf[k + w];
+            }
+            bad++;
+        }
+    }
+    if (bad != 0)
+    {
+        pS->quarHits++;
+        NV_PRINTF(LEVEL_ERROR,
+                  "vramevict: QUARANTINE HIT: video memory moved away from pid %u (%llu KiB, kind 0x%x) was written after release: "
+                  "%llu sampled words changed, first at +0x%llx (fb 0x%llx) = %08x %08x %08x %08x, %llu ms after release\n",
+                  pQr->pid, pQr->size >> 10, pQr->kind, bad, firstOff,
+                  memdescGetPhysAddr(pQr->pMd, AT_GPU, firstOff),
+                  first[0], first[1], first[2], first[3], (now - pQr->tNs) / 1000000ULL);
+    }
+    portMemFree(pBuf);
+}
+
+//
+// Check and free quarantined video memory older than the hold time (all of it
+// with bAll). bCheck is false where the copy engine may not be usable.
+//
+static void
+_veQuarantineProcess(OBJGPU *pGpu, VE_GPU_STATE *pS, NvU64 now, NvBool bAll, NvBool bCheck)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    NvU64          hold = (NvU64)osVramQuarantineSecs() * VE_SEC_NS;
+    NvU32          done = 0;
+    NvU32          i    = 0;
+
+    while (i < pS->numQuar)
+    {
+        VE_QUAR *pQr = &pS->quar[i];
+
+        if (!bAll && hold != 0 && now - pQr->tNs < hold)
+        {
+            i++;
+            continue;
+        }
+        if (!bAll && done == 4)
+            break;
+        if (bCheck)
+            _veQuarantineCheck(pGpu, pS, pQr, now);
+        NV_ASSERT_OK(memmgrFree(pGpu, pMemoryManager, pQr->pHeap, pQr->hClient, pQr->hParent,
+                                0, pQr->owner, pQr->pMd));
+        pS->quarBytes -= NV_MIN(pS->quarBytes, pQr->size);
+        pS->quar[i] = pS->quar[--pS->numQuar];
+        done++;
+        if (pS->quarChecked != 0 && (pS->quarChecked % 256) == 0 && bCheck)
+            NV_PRINTF(LEVEL_ERROR, "vramevict: quarantine: %llu object(s) checked, %llu hit(s)\n",
+                      pS->quarChecked, pS->quarHits);
+    }
+}
+
 static NV_STATUS
 _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 {
@@ -1212,9 +1372,7 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 
     pMemory->pMemDesc = pNew;
     NV_ASSERT(pOld->RefCount == 1);
-    NV_ASSERT_OK(memmgrFree(pGpu, pMemoryManager, pOld->pHeap,
-                            RES_GET_CLIENT_HANDLE(pMemory), RES_GET_PARENT_HANDLE(pMemory),
-                            0, pMemory->HeapOwner, pOld));
+    _veReleaseOld(pGpu, pMemory, pOld);
 
     return NV_OK;
 
@@ -2087,6 +2245,8 @@ _vePromoteTick(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pEvent)
     }
 
     _veSampleActivity(pGpu, pS, now);
+    if (pS->numQuar != 0)
+        _veQuarantineProcess(pGpu, pS, now, NV_FALSE, NV_TRUE);
     _veMaybeQueueTrim(pGpu, pS, now);
     _veMaybeQueueBudget(pGpu, pS, now);
     if (pS->evictedBytes == 0)
@@ -2175,6 +2335,7 @@ vidmemEvictSuspend(OBJGPU *pGpu)
     if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
         return;
     pS = &s_veState[pGpu->gpuInstance];
+    _veQuarantineProcess(pGpu, pS, _veNowNs(), NV_TRUE, NV_FALSE);
     pS->bSuspended = NV_TRUE;
     if (pS->pTmrEvent != NULL)
         tmrEventDestroy(GPU_GET_TIMER(pGpu), pS->pTmrEvent);
@@ -2209,6 +2370,7 @@ vidmemEvictTeardown(OBJGPU *pGpu)
     if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
         return;
     pS = &s_veState[pGpu->gpuInstance];
+    _veQuarantineProcess(pGpu, pS, _veNowNs(), NV_TRUE, NV_FALSE);
     if (pS->pTmrEvent != NULL)
         tmrEventDestroy(GPU_GET_TIMER(pGpu), pS->pTmrEvent);
     pS->pTmrEvent    = NULL;

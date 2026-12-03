@@ -3769,3 +3769,16 @@ NvU32 NV_API_CALL os_vram_reclaim_enabled(void)
 {
     return READ_ONCE(nv_vram_reclaim) != 0;
 }
+
+/*
+ * Debugging aid, /sys/module/nvidia/parameters/vram_quarantine: hold video
+ * memory released by an eviction for this many seconds, filled with a canary,
+ * and report any write to it before it is freed. 0 (default) frees at once.
+ */
+static unsigned int nv_vram_quarantine;
+module_param_named(vram_quarantine, nv_vram_quarantine, uint, 0644);
+
+NvU32 NV_API_CALL os_vram_quarantine_secs(void)
+{
+    return READ_ONCE(nv_vram_quarantine);
+}
