@@ -88,6 +88,7 @@ typedef struct
     NvU32    srcRuns;
     NvU32    dstRuns;
     NvBool   bHugeSysmem;
+    NvBool   bDecompressed;
     NvU64    tFlushNs;
     NvU64    tInvalNs;
     NvHandle hClients[VE_MAX_CHANNELS];
@@ -1320,7 +1321,36 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
     pV->dstRuns    = _veCountRuns(pNew);
     pV->tCopyNs    = _veNowNs();
     pV->tQuiesceNs = pV->tCopyNs - pV->tQuiesceNs;
-    status = ceutilsMemcopy(pCeUtils, &copyParams);
+    if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, memdescGetPteKind(pOld)))
+    {
+        //
+        // A physical copy-engine read returns what is stored in the pages, not
+        // the data: compressed blocks come back compressed and blocks cleared
+        // through compression (whose contents live only in the compression
+        // state) come back as whatever the pages held before. Read compressed
+        // surfaces through a mapping with their own kind, which decompresses.
+        //
+        const NvU64 slice = 2 * VE_MIB;
+        NvU64       off;
+
+        status = NV_OK;
+        for (off = 0; off < size && status == NV_OK; off += slice)
+        {
+            TRANSFER_SURFACE src = {0};
+            TRANSFER_SURFACE dst = {0};
+
+            src.pMemDesc = pOld;
+            src.offset   = off;
+            dst.pMemDesc = pNew;
+            dst.offset   = off;
+            status = memmgrMemCopy(pMemoryManager, &dst, &src, NV_MIN(slice, size - off), TRANSFER_FLAGS_NONE);
+        }
+        pV->bDecompressed = NV_TRUE;
+    }
+    else
+    {
+        status = ceutilsMemcopy(pCeUtils, &copyParams);
+    }
     pV->tCopyNs  = _veNowNs() - pV->tCopyNs;
     pV->tRemapNs = _veNowNs();
     if (status != NV_OK)
@@ -1622,12 +1652,12 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
             _veNoteEvicted(pGpu, pCands[i].pMemory, pOwner ? pOwner->ProcID : 0, pCands[i].size);
             freed += pCands[i].size;
             numEvicted++;
-            NV_PRINTF(LEVEL_ERROR, "vramevict: moved %llu MiB of pid %u va 0x%llx to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s)\n",
+            NV_PRINTF(LEVEL_ERROR, "vramevict: moved %llu MiB of pid %u va 0x%llx to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s%s)\n",
                       pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV),
                       (_veNowNs() - t0) / 1000,
                       pV->numMaps, pV->numChannels, pV->pageSize / 1024,
                       pV->tAllocNs / 1000, pV->tQuiesceNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
-                      pV->srcRuns, pV->dstRuns, pV->bHugeSysmem ? " 2M" : "");
+                      pV->srcRuns, pV->dstRuns, pV->bHugeSysmem ? " 2M" : "", pV->bDecompressed ? " decompressed" : "");
         }
         else
         {
