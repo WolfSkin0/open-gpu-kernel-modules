@@ -396,6 +396,56 @@ deviceCtrlCmdDmaSetPageDirectory_IMPL
     // there are no use cases for vGPU or SLI with these systems, so those are
     // not handled here.
     //
+    //
+    // The same applies to any GSP GPU when the client places the root page
+    // directory in system memory (UVM does this when video memory is full):
+    // pParams->physAddress is the CPU physical address, and GSP-RM programs
+    // the PDB with whatever it is sent. With DMA remapping enabled that
+    // address is not mapped for the GPU, and the first page walk faults
+    // (IOMMU page fault, Xid 31 FAULT_PDE, Xid 154). Commit on the CPU
+    // first so the IOVA exists, then send GSP-RM the GPU address.
+    //
+    if (!pGpu->pGpuArch->bGpuArchIsZeroFb && IS_GSP_CLIENT(pGpu) &&
+        (DRF_VAL(0080_CTRL_DMA_SET_PAGE_DIRECTORY, _FLAGS, _APERTURE, pParams->flags) !=
+         NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_FLAGS_APERTURE_VIDMEM))
+    {
+        NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS gspParams;
+        MEMORY_DESCRIPTOR *pPdb;
+
+        NV_ASSERT_OK_OR_RETURN(gvaspaceExternalRootDirCommit(pGVAS,
+                                                             hClient,
+                                                             pGpu,
+                                                             pParams));
+
+        pPdb = vaspaceGetPageDirBase(pVAS, pGpu);
+        gspParams = *pParams;
+        if (pPdb == NULL || memdescGetAddressSpace(pPdb) != ADDR_SYSMEM)
+        {
+            status = NV_ERR_INVALID_STATE;
+        }
+        else
+        {
+            gspParams.physAddress = memdescGetPhysAddr(pPdb, AT_GPU, 0);
+            NV_RM_RPC_CONTROL(pGpu,
+                              hClient,
+                              hDevice,
+                              NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY,
+                              &gspParams,
+                              sizeof(NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS),
+                              status);
+        }
+
+        if (status != NV_OK)
+        {
+            NV0080_CTRL_DMA_UNSET_PAGE_DIRECTORY_PARAMS unsetParams = {0};
+
+            unsetParams.hVASpace    = pParams->hVASpace;
+            unsetParams.subDeviceId = pParams->subDeviceId;
+            gvaspaceExternalRootDirRevoke(pGVAS, pGpu, &unsetParams);
+        }
+        return status;
+    }
+
     if (pGpu->pGpuArch->bGpuArchIsZeroFb && IS_GSP_CLIENT(pGpu))
     {
         NV_ASSERT_OK_OR_RETURN(gvaspaceExternalRootDirCommit(pGVAS,
