@@ -48,6 +48,7 @@
 static void RmUnmapBusAperture (OBJGPU *, NvP64, NvU64, NvBool, NvP64);
 
 #include "gpu/conf_compute/conf_compute.h"
+void vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject);
 
 typedef struct RS_CPU_MAP_PARAMS RmMapParams;
 typedef struct RS_CPU_UNMAP_PARAMS RmUnmapParams;
@@ -1156,6 +1157,8 @@ rmapiMapToCpuWithSecInfoV2
     NV_PRINTF(LEVEL_INFO,
               "Nv04MapMemory:  offset: %llx length: %llx flags:0x%x\n",
               offset, length, *flags);
+
+    vidmemEvictPromoteHandle(hClient, hMemory);
 
     status = rmapiPrologue(pRmApi, &rmApiContext);
     if (status != NV_OK)

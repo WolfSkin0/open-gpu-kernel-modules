@@ -21,7 +21,10 @@
  * DEALINGS IN THE SOFTWARE.
  */
 
+#include "mem_mgr/memacct.h"
 #include "kernel/gpu/fifo/kernel_channel_group_api.h"
+
+NvU64 vidmemEvictForAlloc(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void *pReqPool);
 
 #include "kernel/core/locks.h"
 #include "kernel/gpu/fifo/kernel_channel_group.h"
@@ -602,8 +605,36 @@ done:
     if ((rmStatus == NV_OK) && bReserveMem)
     {
         // GPU lock should not be held when reserving memory for ctxBufPool
-        NV_CHECK_OK(rmStatus, LEVEL_ERROR,
-            ctxBufPoolReserve(pGpu, pKernelChannelGroup->pCtxBufPool, bufInfoList, bufCount));
+        rmStatus = ctxBufPoolReserve(pGpu, pKernelChannelGroup->pCtxBufPool, bufInfoList, bufCount);
+        {
+            NvU32 evictTries;
+            NvU64 needed = 0;
+            NvU32 b;
+
+            for (b = 0; b < bufCount; b++)
+                needed += bufInfoList[b].size + bufInfoList[b].align;
+
+            void *pReqPool = (rmStatus == NV_ERR_NO_MEMORY) ? memacctGetRequesterPool(pGpu->gpuId) : NULL;
+
+            for (evictTries = 0; evictTries < 3 && rmStatus == NV_ERR_NO_MEMORY; evictTries++)
+            {
+                NvU64 freed;
+
+                if (!rmapiLockIsWriteOwner() ||
+                    rmDeviceGpuLockIsOwner(pGpu->gpuInstance) || rmGpuLockIsOwner())
+                    break;
+                if (rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_FIFO) != NV_OK)
+                    break;
+                freed = vidmemEvictForAlloc(pGpu, pCallContext->pClient, needed, pReqPool);
+                rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+                if (freed == 0)
+                    break;
+                rmStatus = ctxBufPoolReserve(pGpu, pKernelChannelGroup->pCtxBufPool, bufInfoList, bufCount);
+            }
+            memacctPutRequesterPool(pReqPool);
+        }
+        if (rmStatus != NV_OK)
+            NV_PRINTF(LEVEL_ERROR, "ctxBufPoolReserve failed: 0x%x\n", rmStatus);
         if (rmStatus != NV_OK)
         {
             // Acquire the lock again for the cleanup path

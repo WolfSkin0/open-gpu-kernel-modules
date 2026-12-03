@@ -916,6 +916,7 @@ NV_CHECK_TRUE_OR_GOTO(status, LEVEL_ERROR,
     pMemoryDst->Pitch           = pMemorySrc->Pitch;
     pMemoryDst->Type            = pMemorySrc->Type;
     pMemoryDst->Flags           = pMemorySrc->Flags;
+    pMemoryDst->bVeMappable     = pMemorySrc->bVeMappable;
     pMemoryDst->tag             = pMemorySrc->tag;
     pMemoryDst->pHwResource     = pMemorySrc->pHwResource;
     pMemoryDst->isMemDescOwner  = NV_FALSE;
