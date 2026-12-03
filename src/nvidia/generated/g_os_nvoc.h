@@ -358,7 +358,7 @@ NvU32 osCgroupEvictProtection(void *requesterPool, void *victimPool, void *rootP
 void *osMemacctGetCurrentPool(void *pRegion);
 NvBool osVramReclaimEnabled(void);
 NvU32 osVramQuarantineSecs(void);
-NvBool osVramReclaimCompressed(void);
+NvU32 osVramReclaimCompressed(void);
 NvU32 osVramReclaimCompressedPid(void);
 
 NV_STATUS  NV_FORCERESULTCHECK osAcquireRmSema(void *);

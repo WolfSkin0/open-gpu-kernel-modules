@@ -81,6 +81,7 @@ typedef struct
     NvU64 encryptIvAddr; // IV value that was used for ecryption, requirements are the same as for authTagAddr. Required
 
     NvU64 srcVirtualVA;  // Virtual mode only: the source is this linear VA range in the channel's VAS (0: use pSrcMemDesc)
+    NvU64 dstVirtualVA;  // Virtual mode only: the destination is this linear VA range in the channel's VAS (0: use pDstMemDesc)
 
 } CEUTILS_MEMCOPY_PARAMS;
 

@@ -877,6 +877,7 @@ ceutilsMemcopy_IMPL
     channelPbInfo.authTagAddr = pParams->authTagAddr;
     channelPbInfo.encryptIvAddr = pParams->encryptIvAddr;
     channelPbInfo.bSrcVirtual = (pParams->srcVirtualVA != 0) && pChannel->bUseVasForCeCopy;
+    channelPbInfo.bDstVirtual = (pParams->dstVirtualVA != 0) && pChannel->bUseVasForCeCopy;
 
     srcPageGranularity = pSrcMemDesc->pageArrayGranularity;
     dstPageGranularity = pDstMemDesc->pageArrayGranularity;
@@ -901,7 +902,7 @@ ceutilsMemcopy_IMPL
         NvU64 maxContigSizeSrc = (bSrcContig || channelPbInfo.bSrcVirtual) ? copyLength :
             _ceutilsContigRun(pSrcMemDesc, srcAddrTranslation, srcOffset, srcPageGranularity,
                               srcPageGranularity - srcAddr % srcPageGranularity, NV_MIN(copyLength, CE_MAX_BYTES_PER_LINE));
-        NvU64 maxContigSizeDst = bDstContig ? copyLength :
+        NvU64 maxContigSizeDst = (bDstContig || channelPbInfo.bDstVirtual) ? copyLength :
             _ceutilsContigRun(pDstMemDesc, dstAddrTranslation, dstOffset, dstPageGranularity,
                               dstPageGranularity - dstAddr % dstPageGranularity, NV_MIN(copyLength, CE_MAX_BYTES_PER_LINE));
         NvU32 copySizeContig = (NvU32)NV_MIN(NV_MIN(copyLength, NV_MIN(maxContigSizeSrc, maxContigSizeDst)), CE_MAX_BYTES_PER_LINE);
@@ -911,7 +912,8 @@ ceutilsMemcopy_IMPL
 
         channelPbInfo.srcAddr = channelPbInfo.bSrcVirtual ? (pParams->srcVirtualVA + srcOffset) :
                                 memdescGetPtePhysAddr(pSrcMemDesc, srcAddrTranslation, srcOffset);
-        channelPbInfo.dstAddr = memdescGetPtePhysAddr(pDstMemDesc, dstAddrTranslation, dstOffset);
+        channelPbInfo.dstAddr = channelPbInfo.bDstVirtual ? (pParams->dstVirtualVA + dstOffset) :
+                                memdescGetPtePhysAddr(pDstMemDesc, dstAddrTranslation, dstOffset);
         channelPbInfo.size = copySizeContig;
         status = _ceutilsSubmitPushBuffer(pCeUtils, bPipelined, copySizeContig == copyLength, &channelPbInfo);
         if (status != NV_OK)
