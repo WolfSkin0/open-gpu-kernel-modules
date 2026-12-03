@@ -3752,8 +3752,3 @@ NvU32 NV_API_CALL os_vram_reclaim_enabled(void)
 {
     return READ_ONCE(nv_vram_reclaim) != 0;
 }
-
-void NV_API_CALL os_vram_debug_dump_stack(void)
-{
-    dump_stack();
-}

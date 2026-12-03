@@ -1213,30 +1213,6 @@ cleanup:
         }
     }
 
-    if (status == NV_OK)
-    {
-        RsClient *pDbgClient   = RES_GET_CLIENT(pKernelChannel);
-        RmClient *pDbgRmClient = dynamicCast(pDbgClient, RmClient);
-
-        if (pDbgClient->type == CLIENT_TYPE_KERNEL || pDbgRmClient == NULL ||
-            rmclientGetCachedPrivilege(pDbgRmClient) >= RS_PRIV_LEVEL_KERNEL)
-        {
-            MEMORY_DESCRIPTOR *pDbgPdb   = (pKernelChannel->pVAS != NULL) ?
-                                           vaspaceGetPageDirBase(pKernelChannel->pVAS, pGpu) : NULL;
-            MEMORY_DESCRIPTOR *pDbgUserd = pKernelChannel->pUserdSubDeviceMemDesc[gpumgrGetSubDeviceInstanceFromGpu(pGpu)];
-
-            NV_PRINTF(LEVEL_ERROR,
-                      "vramevict-dbg: new kernel channel tag 0x%08x pid %u client 0x%x uvm %d vas %p pdb %s %llx userd %s %llx\n",
-                      kchannelGetDebugTag(pKernelChannel), pKernelChannel->ProcessID,
-                      RES_GET_CLIENT_HANDLE(pKernelChannel), pKernelChannel->bUvmOwned,
-                      pKernelChannel->pVAS,
-                      (pDbgPdb != NULL) ? memdescGetApertureString(memdescGetAddressSpace(pDbgPdb)) : "none",
-                      (pDbgPdb != NULL) ? memdescGetPhysAddr(pDbgPdb, AT_GPU, 0) : 0ULL,
-                      (pDbgUserd != NULL) ? memdescGetApertureString(memdescGetAddressSpace(pDbgUserd)) : "none",
-                      (pDbgUserd != NULL) ? memdescGetPhysAddr(pDbgUserd, AT_GPU, 0) : 0ULL);
-        }
-    }
-
     return status;
 }
 

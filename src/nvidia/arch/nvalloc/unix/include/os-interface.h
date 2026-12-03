@@ -319,7 +319,6 @@ void NV_API_CALL os_dmem_cgroup_pool_state_put(void *pool);
 NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low);
 NvU32 NV_API_CALL os_dmem_cgroup_evict_protection(void *requester_pool, void *victim_pool, void *root_pool);
 NvU32 NV_API_CALL os_vram_reclaim_enabled(void);
-void  NV_API_CALL os_vram_debug_dump_stack(void);
 void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region);
 void* NV_API_CALL os_cgroup_get_from_fd(NvU32 fd);
 void NV_API_CALL os_cgroup_put(void *cgroup);
@@ -336,7 +335,6 @@ void* NV_API_CALL os_cgroup_parent(void *cgroup);
 #define os_dmem_cgroup_evict_protection(...)     OS_DMEM_EVICT_ALLOWED
 #define os_dmem_cgroup_get_current_pool(...)     NULL
 #define os_vram_reclaim_enabled()                1
-#define os_vram_debug_dump_stack()
 #define os_cgroup_get_from_fd(...)               NULL
 #define os_cgroup_put(...)
 #define os_cgroup_get(...)
