@@ -188,6 +188,8 @@
 --undefined=rm_gpu_numa_online
 --undefined=rm_gpu_numa_offline
 --undefined=rm_is_device_sequestered
+--undefined=rm_vidmem_recharge_pending
+--undefined=rm_vidmem_recharge_current
 --undefined=nv_vgpu_create_request
 --undefined=nv_vgpu_delete
 --undefined=nv_vgpu_get_bar_info

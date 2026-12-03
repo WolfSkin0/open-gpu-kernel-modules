@@ -22,6 +22,7 @@
  */
 
 #include "mem_mgr/video_mem.h"
+#include "mem_mgr/memacct.h"
 #include "gpu/mem_mgr/mem_desc.h"
 #include "gpu/mem_mgr/heap.h"
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
@@ -38,6 +39,11 @@
 #include "gpu/bus/kern_bus.h"
 
 #include "class/cl0040.h" // NV01_MEMORY_LOCAL_USER
+
+NvU64 vidmemEvictForAlloc(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void *pReqPool);
+void vidmemEvictNoteFreed(OBJGPU *pGpu, NvU32 pid, NvU64 size);
+void vidmemEvictForgetMemory(Memory *pMemory);
+void vidmemEvictNoteAlloc(OBJGPU *pGpu);
 
 /*!
  * _vidmemQueryAlignment
@@ -464,12 +470,26 @@ vidmemCopyConstruct
     NV_STATUS          status       = NV_ERR_INVALID_ARGUMENT;
     KernelBus         *pKernelBus    = GPU_GET_KERNEL_BUS(pGpu);
     NvBool             bSrcLockAcquired = NV_FALSE;
+    NvBool             bInVram       = (memdescGetAddressSpace(pMemDesc) == ADDR_FBMEM);
 
     if (!rmDeviceGpuLockIsOwner(pGpu->gpuInstance) && !rmGpuLockIsOwner())
     {
         NV_ASSERT_OK_OR_RETURN(rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM));
 
         bSrcLockAcquired = NV_TRUE;
+    }
+
+    //
+    // An evicted object lives in system memory: it has no static BAR1 mapping
+    // and no heap/PMA block to reference. memCopyConstruct's memdescAddRef
+    // keeps the shared copy alive; vidmemDestruct frees it with the last dup.
+    //
+    if (!bInVram)
+    {
+        NV_PRINTF(LEVEL_ERROR, "vramevict: dup of a sysmem-resident object (%llu KiB)\n",
+                  memdescGetSize(pMemDesc) >> 10);
+        status = NV_OK;
+        goto done;
     }
 
     if (kbusShouldRefcountConstruct_HAL(pGpu, pKernelBus, pMemDesc))
@@ -585,6 +605,7 @@ vidmemConstruct_IMPL
     NvU64                        sizeOut;
     NvU64                        offsetOut;
     NvBool                       bLockAcquired         = NV_FALSE;
+    NvBool                       bVeMappable           = NV_FALSE;
     NvU32                        attr                  = 0;
     NvU32                        attr2                 = 0;
     FB_ALLOC_INFO               *pFbAllocInfo          = NULL;
@@ -616,6 +637,13 @@ vidmemConstruct_IMPL
                             pDevice->defaultVidmemPhysicalityOverride,
                             pAllocData->attr);
     }
+
+    //
+    // stdmemValidateParams forces MAP_NOT_REQUIRED; the client's own value is
+    // the only hint that the memory may be CPU-mapped later (Vulkan sets it for
+    // device-local-only memory types, never for host-visible ones).
+    //
+    bVeMappable = !(pAllocData->flags & NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED);
 
     NV_CHECK_OK_OR_RETURN(LEVEL_WARNING, stdmemValidateParams(pGpu, pRmClient, pAllocData));
     NV_CHECK_OR_RETURN(LEVEL_WARNING,
@@ -712,6 +740,25 @@ vidmemConstruct_IMPL
     {
         pAllocRequest->pGpu = pGpu;
         rmStatus = _vidmemPmaAllocate(vidmemGetHeap(pGpu, pDevice, NV_FALSE, NV_FALSE), pAllocRequest);
+        {
+            NvU32 evictTries;
+
+            for (evictTries = 0; evictTries < 3 && rmStatus == NV_ERR_NO_MEMORY; evictTries++)
+            {
+                NvU64 freed;
+
+                if (!rmapiLockIsWriteOwner() ||
+                    rmDeviceGpuLockIsOwner(pGpu->gpuInstance) || rmGpuLockIsOwner())
+                    break;
+                if (rmDeviceGpuLocksAcquire(pGpu, GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM) != NV_OK)
+                    break;
+                freed = vidmemEvictForAlloc(pGpu, pRsClient, pAllocData->size, memacctChargePool(pMemory->pCharge));
+                rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
+                if (freed == 0)
+                    break;
+                rmStatus = _vidmemPmaAllocate(vidmemGetHeap(pGpu, pDevice, NV_FALSE, NV_FALSE), pAllocRequest);
+            }
+        }
         if (NV_OK != rmStatus)
             goto done;
     }
@@ -729,6 +776,7 @@ vidmemConstruct_IMPL
             NV_ASSERT_OR_GOTO(NV_OK == rmStatus, done);
 
             bLockAcquired = NV_TRUE;
+            vidmemEvictNoteAlloc(pGpu);
         }
         else
         {
@@ -872,6 +920,7 @@ vidmemConstruct_IMPL
                                   pTopLevelMemDesc, pAllocData->owner, pHeap, pAllocData->attr,
                                   pAllocData->attr2, 0, pAllocData->type,
                                   pAllocData->tag, &hwResource);
+    pMemory->bVeMappable = bVeMappable;
     if (rmStatus != NV_OK)
     {
         memdescFree(pTopLevelMemDesc);
@@ -1095,8 +1144,27 @@ vidmemDestruct_IMPL
         }
     }
 
+    vidmemEvictForgetMemory(pMemory);
     memacctReleaseCharge(pMemory->pCharge);
     memDestructCommon(pMemory);
+
+    if (memdescGetAddressSpace(pMemDesc) == ADDR_SYSMEM)
+    {
+        //
+        // Evicted object. memDestructCommon already dropped this Memory from
+        // the dup list; the pages go only with the last dup, every dup drops
+        // its memdesc reference.
+        //
+        if (pMemDesc->DupCount == 0)
+        {
+            RmClient *pOwnerClient = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
+
+            vidmemEvictNoteFreed(pGpu, pOwnerClient ? pOwnerClient->ProcID : 0, memdescGetSize(pMemDesc));
+            memdescFree(pMemDesc);
+        }
+        memdescDestroy(pMemDesc);
+        return;
+    }
 
     if (kbusShouldRefcountConstruct_HAL(pGpu, pKernelBus, pMemDesc))
     {
