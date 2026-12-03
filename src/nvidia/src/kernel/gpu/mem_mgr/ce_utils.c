@@ -773,6 +773,36 @@ ceutilsMemset_IMPL
     return status;
 }
 
+
+//
+// Length of the physically contiguous (as programmed into CE) run starting at
+// offset, given the bytes left in the first page-array entry. Lets one launch
+// cover consecutive page-array entries that are contiguous, instead of one
+// launch per entry.
+//
+static NvU64
+_ceutilsContigRun
+(
+    MEMORY_DESCRIPTOR  *pMemDesc,
+    ADDRESS_TRANSLATION addressTranslation,
+    NvU64               offset,
+    NvU64               granularity,
+    NvU64               firstChunk,
+    NvU64               maxLength
+)
+{
+    NvU64 base = memdescGetPtePhysAddr(pMemDesc, addressTranslation, offset);
+    NvU64 run  = firstChunk;
+
+    while (run < maxLength &&
+           memdescGetPtePhysAddr(pMemDesc, addressTranslation, offset + run) == base + run)
+    {
+        run += granularity;
+    }
+
+    return NV_MIN(run, maxLength);
+}
+
 NV_STATUS
 ceutilsMemcopy_IMPL
 (
@@ -867,8 +897,12 @@ ceutilsMemcopy_IMPL
         //
         NvU64 srcAddr = memdescGetPhysAddr(pSrcMemDesc, srcAddrTranslation, srcOffset);
         NvU64 dstAddr = memdescGetPhysAddr(pDstMemDesc, dstAddrTranslation, dstOffset);
-        NvU64 maxContigSizeSrc = bSrcContig ? copyLength : (srcPageGranularity - srcAddr % srcPageGranularity);
-        NvU64 maxContigSizeDst = bDstContig ? copyLength : (dstPageGranularity - dstAddr % dstPageGranularity);
+        NvU64 maxContigSizeSrc = bSrcContig ? copyLength :
+            _ceutilsContigRun(pSrcMemDesc, srcAddrTranslation, srcOffset, srcPageGranularity,
+                              srcPageGranularity - srcAddr % srcPageGranularity, NV_MIN(copyLength, CE_MAX_BYTES_PER_LINE));
+        NvU64 maxContigSizeDst = bDstContig ? copyLength :
+            _ceutilsContigRun(pDstMemDesc, dstAddrTranslation, dstOffset, dstPageGranularity,
+                              dstPageGranularity - dstAddr % dstPageGranularity, NV_MIN(copyLength, CE_MAX_BYTES_PER_LINE));
         NvU32 copySizeContig = (NvU32)NV_MIN(NV_MIN(copyLength, NV_MIN(maxContigSizeSrc, maxContigSizeDst)), CE_MAX_BYTES_PER_LINE);
 
         NV_PRINTF(LEVEL_INFO, "CeUtils Memcopy dstAddr: %llx, srcAddr: %llx, size: %x\n",
