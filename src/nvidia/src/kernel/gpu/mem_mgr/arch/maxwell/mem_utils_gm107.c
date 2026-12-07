@@ -521,6 +521,11 @@ memmgrMemUtilsChannelInitialize_GM107
                                 SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE) ;
             }
             pVa->vaSize += fbSize + pChannel->channelSize + SCRUBBER_VASPACE_BUFFER_SIZE;
+            if (pChannel->bUseVasForCeCopy)
+            {
+                // Room for extra FB aliases with other kinds (see CHANNEL_EXTRA_FB_ALIASES).
+                pVa->vaSize += CHANNEL_EXTRA_FB_ALIASES * (NV_ALIGN_UP64(fbSize, RM_PAGE_SIZE_HUGE) + RM_PAGE_SIZE_HUGE);
+            }
 
             //
             // We definitely need ALLOW_ZERO_ADDRESS, but SKIP_SCRUB_MEMPOOL is a patch
