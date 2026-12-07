@@ -2358,6 +2358,27 @@ NvBool osVramReclaimEnabled(void)
     return os_vram_reclaim_enabled() != 0;
 }
 
+NvU32 osVramReclaimLogLevel(void)
+{
+    return os_vram_reclaim_log_level();
+}
+
+void osVramReclaimLog(const char *fmt, ...)
+{
+    char    buf[320];
+    va_list args;
+
+    va_start(args, fmt);
+    os_vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    os_vram_reclaim_log(buf);
+}
+
+NvU32 osVramReclaimCompressed(void)
+{
+    return os_vram_reclaim_compressed();
+}
+
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)
 {
     NvU32 gpuMode   = gpuGetMode(pGpu);
