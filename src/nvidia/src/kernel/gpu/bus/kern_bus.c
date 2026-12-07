@@ -43,6 +43,7 @@
 #include "nvrm_registry.h"
 
 #include "kernel/gpu/fifo/kernel_fifo.h"
+NvU64 vidmemEvictBudgetBonus(OBJGPU *pGpu);
 
 static NV_STATUS kbusInitRegistryOverrides(OBJGPU *pGpu, KernelBus *pKernelBus);
 
@@ -1274,6 +1275,7 @@ kbusUpdateRusdStatistics_IMPL
                 gpushareddataWriteFinish(pGpu, pmaMemoryInfo);
                 totalMem = MEM_RD64(&pPmaInfo->totalPmaMemory);
                 freeMem = MEM_RD64(&pPmaInfo->freePmaMemory);
+                freeMem -= NV_MIN(freeMem, vidmemEvictBudgetBonus(pGpu));
                 fbInUse = totalMem - freeMem;
 
                 // Available size in KB

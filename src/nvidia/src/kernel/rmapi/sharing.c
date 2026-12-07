@@ -31,6 +31,7 @@
 #include "gpu/gpu_resource.h"
 #include "gpu/gpu.h"
 #include "kernel/gpu/gsp/gsp_trace_rats_macro.h"
+void vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject);
 
 static NV_STATUS
 _RmDupObject
@@ -111,6 +112,8 @@ rmapiDupObjectWithSecInfo
     NV_PRINTF(LEVEL_INFO,
               "Nv04DupObject:  hClientSrc:0x%x hObjectSrc:0x%x flags:0x%x\n",
               hClientSrc, hObjectSrc, flags);
+
+    vidmemEvictPromoteHandle(hClientSrc, hObjectSrc);
 
     status = rmapiPrologue(pRmApi, &rmApiContext);
     if (status != NV_OK)

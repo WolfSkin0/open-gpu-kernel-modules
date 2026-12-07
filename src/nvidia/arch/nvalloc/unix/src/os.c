@@ -2308,6 +2308,11 @@ void osMemacctReleaseCharge(void *pool, NvLength size)
     os_dmem_cgroup_uncharge(pool, size);
 }
 
+void *osMemacctPoolGet(void *pool)
+{
+    return os_dmem_cgroup_pool_get(pool);
+}
+
 void osMemacctPoolStatePut(void *pool)
 {
     os_dmem_cgroup_pool_state_put(pool);
@@ -2346,6 +2351,11 @@ NvU32 osCgroupEvictProtection(void *requesterPool, void *victimPool, void *rootP
 void *osMemacctGetCurrentPool(void *pRegion)
 {
     return os_dmem_cgroup_get_current_pool(pRegion);
+}
+
+NvBool osVramReclaimEnabled(void)
+{
+    return os_vram_reclaim_enabled() != 0;
 }
 
 void osGetTimeoutParams(OBJGPU *pGpu, NvU32 *pTimeoutUs, NvU32 *pScale, NvU32 *pFlags)

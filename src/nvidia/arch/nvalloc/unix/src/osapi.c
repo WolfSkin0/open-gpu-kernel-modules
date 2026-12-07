@@ -5002,6 +5002,34 @@ finish:
 // in paths outside of initialization, e.g., when clients attempt to reference
 // count the device.
 //
+NvBool vidmemRechargePendingForCurrent(void);
+void   vidmemRechargeCurrent(void);
+
+NvBool NV_API_CALL rm_vidmem_recharge_pending(void)
+{
+    return vidmemRechargePendingForCurrent();
+}
+
+void NV_API_CALL rm_vidmem_recharge_current(
+    nvidia_stack_t *sp
+)
+{
+    THREAD_STATE_NODE threadState;
+    void *fp;
+
+    NV_ENTER_RM_RUNTIME(sp,fp);
+    threadStateInit(&threadState, THREAD_STATE_FLAGS_NONE);
+
+    if (rmapiLockAcquire(API_LOCK_FLAGS_NONE, RM_LOCK_MODULES_OSAPI) == NV_OK)
+    {
+        vidmemRechargeCurrent();
+        rmapiLockRelease();
+    }
+
+    threadStateFree(&threadState, THREAD_STATE_FLAGS_NONE);
+    NV_EXIT_RM_RUNTIME(sp,fp);
+}
+
 NvBool NV_API_CALL rm_is_device_sequestered(
     nvidia_stack_t *sp,
     nv_state_t *pNv

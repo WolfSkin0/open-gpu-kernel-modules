@@ -190,6 +190,7 @@ struct Memory {
     NvU64 gpuAcctSessionId;
     MemoryCharge *pCharge;
     VGPU_NS_INTR vgpuNsIntr;
+    NvBool bVeMappable;
 };
 
 
