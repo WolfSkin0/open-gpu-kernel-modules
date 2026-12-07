@@ -47,6 +47,8 @@ typedef enum
 } MEMACCT_EVICT_PROT;
 
 void *memacctChargePool(MemoryCharge *pCharge);
+void *memacctChargePoolGet(MemoryCharge *pCharge);
+void memacctPoolPut(void *pPool);
 void *memacctGetRequesterPool(NvU32 gpuId);
 void memacctPutRequesterPool(void *pPool);
 MEMACCT_EVICT_PROT memacctEvictProtection(void *pReqPool, MemoryCharge *pVictimCharge);

@@ -3703,6 +3703,22 @@ void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region)
         return NULL;
     return pool;
 }
+
+/*
+ * Take an extra reference on a pool: the common ancestor of a pool with
+ * itself is the pool, returned with a reference held. Drop it with
+ * os_dmem_cgroup_pool_state_put().
+ */
+void* NV_API_CALL os_dmem_cgroup_pool_get(void *pool)
+{
+#if defined(NV_DMEM_CGROUP_GET_COMMON_ANCESTOR_PRESENT)
+    if (pool == NULL)
+        return NULL;
+    return dmem_cgroup_get_common_ancestor(pool, pool);
+#else
+    return NULL;
+#endif
+}
 #else // !defined()
 void* NV_API_CALL os_dmem_cgroup_register_region(const char *name, NvU64 size, NvU64 precharge, void **prechargePool) { return NULL; }
 void NV_API_CALL os_dmem_cgroup_unregister_region(void *region, void *prechargePool, NvU64 precharge) {}
@@ -3712,6 +3728,7 @@ void NV_API_CALL os_dmem_cgroup_pool_state_put(void *pool) {}
 NvBool NV_API_CALL os_dmem_cgroup_state_evict_valuable(void *limit_pool, void *test_pool, NvBool ignore_low, NvBool *ret_hit_low) { return NV_FALSE; }
 NvU32 NV_API_CALL os_dmem_cgroup_evict_protection(void *requester_pool, void *victim_pool, void *root_pool) { return OS_DMEM_EVICT_ALLOWED; }
 void* NV_API_CALL os_dmem_cgroup_get_current_pool(void *region) { return NULL; }
+void* NV_API_CALL os_dmem_cgroup_pool_get(void *pool) { return NULL; }
 #endif
 
 #if defined(NV_MISC_CGROUP_PRESENT)
@@ -3738,3 +3755,17 @@ void* NV_API_CALL os_cgroup_get_from_fd(NvU32 fd) { return NULL; }
 void NV_API_CALL os_cgroup_put(void *cgroup) {}
 void NV_API_CALL os_cgroup_get(void *cgroup) {}
 #endif
+
+/*
+ * Runtime switch for VRAM reclaim, writable through
+ * /sys/module/nvidia/parameters/vram_reclaim. 0 stops new evictions,
+ * trims and the budget bonus; objects already in system memory are still
+ * promoted back.
+ */
+static int nv_vram_reclaim = 1;
+module_param_named(vram_reclaim, nv_vram_reclaim, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_enabled(void)
+{
+    return READ_ONCE(nv_vram_reclaim) != 0;
+}

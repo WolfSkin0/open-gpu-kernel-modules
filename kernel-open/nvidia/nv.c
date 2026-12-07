@@ -2498,6 +2498,17 @@ nvidia_poll(
         return POLLHUP;
     }
 
+    if (rm_vidmem_recharge_pending())
+    {
+        nvidia_stack_t *sp = NULL;
+
+        if (nv_kmem_cache_alloc_stack(&sp) == 0)
+        {
+            rm_vidmem_recharge_current(sp);
+            nv_kmem_cache_free_stack(sp);
+        }
+    }
+
     if ((file->f_flags & O_NONBLOCK) == 0)
         poll_wait(file, &nvlfp->waitqueue, wait);
 

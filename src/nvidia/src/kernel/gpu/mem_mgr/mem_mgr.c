@@ -987,6 +987,11 @@ memmgrStateLoad_IMPL
     return NV_OK;
 }
 
+void vidmemEvictTeardown(OBJGPU *pGpu);
+void vidmemEvictSuspend(OBJGPU *pGpu);
+void vidmemEvictResume(OBJGPU *pGpu);
+NvU64 vidmemEvictBudgetBonus(OBJGPU *pGpu);
+
 NV_STATUS
 memmgrStatePreUnload_IMPL
 (
@@ -996,6 +1001,15 @@ memmgrStatePreUnload_IMPL
 )
 {
     KernelMemorySystem *pKernelMemorySystem = GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu);
+    //
+    // Suspend/hibernate (state preserved): evicted objects stay in system
+    // memory and keep their bookkeeping; only the timer stops. Real unload:
+    // full teardown.
+    //
+    if (flags & GPU_STATE_FLAGS_PRESERVING)
+        vidmemEvictSuspend(pGpu);
+    else
+        vidmemEvictTeardown(pGpu);
     NV_ASSERT((flags & GPU_STATE_FLAGS_PRESERVING) || !_memmgrIsZbcSurfaceReferenced(pGpu, pMemoryManager));
 
     if ((flags & GPU_STATE_FLAGS_PRESERVING))
@@ -3285,7 +3299,17 @@ _memmgrPmaStatsUpdateCb
     }
 
     pSharedData = gpushareddataWriteStart(pGpu, pmaMemoryInfo);
-    MEM_WR64(&pSharedData->freePmaMemory, freeMem);
+    {
+        //
+        // Clients (the Vulkan budget) see free memory plus what the eviction
+        // policy may reclaim from idle processes; BAR1 math below keeps using
+        // the real free size.
+        //
+        NvU64 total     = MEM_RD64(&pSharedData->totalPmaMemory);
+        NvU64 published = freeMem + vidmemEvictBudgetBonus(pGpu);
+
+        MEM_WR64(&pSharedData->freePmaMemory, (total != 0 && published > total) ? total : published);
+    }
     gpushareddataWriteFinish(pGpu, pmaMemoryInfo);
 
     if (!bUpdateStaticBar1Size)
@@ -4090,6 +4114,9 @@ memmgrStatePostLoad_IMPL
             return NV_ERR_INVALID_ARGUMENT;
         }
     }
+    if (flags & GPU_STATE_FLAGS_PRESERVING)
+        vidmemEvictResume(pGpu);
+
     return NV_OK;
 }
 
