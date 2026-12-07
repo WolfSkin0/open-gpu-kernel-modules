@@ -149,7 +149,17 @@ typedef struct
     NvU64 authTagAddr;
     NvU64 encryptIvAddr;
 
+    NvBool bSrcVirtual;  // Virtual mode only: srcAddr is a VA in the channel's VAS, used as is
+    NvBool bDstVirtual;  // Virtual mode only: dstAddr is a VA in the channel's VAS, used as is
+
 } CHANNEL_PB_INFO;
+
+//
+// Virtual-mode CeUtils channels reserve address space for this many extra
+// FB-sized aliases, so callers can map the FB again with other PTE kinds
+// (e.g. to read compressed surfaces through their own kind).
+//
+#define CHANNEL_EXTRA_FB_ALIASES 8
 
 NV_STATUS channelSetupIDs(OBJCHANNEL *pChannel, OBJGPU *pGpu, NvBool bUseVasForCeCopy, NvBool bMIGInUse);
 NV_STATUS channelAllocSubdevice(OBJGPU *pGpu, OBJCHANNEL *pChannel);
