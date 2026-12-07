@@ -3769,3 +3769,42 @@ NvU32 NV_API_CALL os_vram_reclaim_enabled(void)
 {
     return READ_ONCE(nv_vram_reclaim) != 0;
 }
+
+/*
+ * /sys/module/nvidia/parameters/vram_reclaim_log: 0 logs failures only,
+ * 1 adds a summary per eviction, trim and promotion pass, 2 (default) adds
+ * a line per moved object, 3 also compares every copy with its source and
+ * reports mismatches as warnings. Activity is logged at KERN_INFO.
+ */
+static int nv_vram_reclaim_log = 2;
+module_param_named(vram_reclaim_log, nv_vram_reclaim_log, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_log_level(void)
+{
+    int level = READ_ONCE(nv_vram_reclaim_log);
+
+    return level < 0 ? 0 : (NvU32)level;
+}
+
+void NV_API_CALL os_vram_reclaim_log(const char *msg)
+{
+    printk(KERN_INFO "NVRM: %s", msg);
+}
+
+/*
+ * /sys/module/nvidia/parameters/vram_reclaim_compressed: which objects with
+ * compressible PTE kinds may be moved, decompressed by the copy engine
+ * reading them through a mapping that mirrors their owner's.
+ *   0: none, they stay in video memory
+ *   1: generic (colour/buffer) kinds
+ *   2: generic and depth/stencil kinds (default)
+ */
+static int nv_vram_reclaim_compressed = 2;
+module_param_named(vram_reclaim_compressed, nv_vram_reclaim_compressed, int, 0644);
+
+NvU32 NV_API_CALL os_vram_reclaim_compressed(void)
+{
+    int level = READ_ONCE(nv_vram_reclaim_compressed);
+
+    return level <= 0 ? 0 : (level >= 2 ? 2 : 1);
+}

@@ -47,6 +47,10 @@
 #include "gpu/bus/third_party_p2p.h"
 #include "os/workitem.h"
 #include "gpu/mem_mgr/phys_mem_allocator/phys_mem_allocator.h"
+#include "gpu/mem_mgr/channel_utils.h"
+#include "class/cl0050.h"      // NV0050_ALLOCATION_PARAMETERS
+#include "class/cl50a0.h"      // NV50_MEMORY_VIRTUAL
+#include "class/cl00c2.h"      // NV01_MEMORY_LOCAL_PHYSICAL
 
 #define VE_MAX_MAPS        64
 #define VE_MAX_CANDIDATES  1024
@@ -88,6 +92,8 @@ typedef struct
     NvU32    srcRuns;
     NvU32    dstRuns;
     NvBool   bHugeSysmem;
+    NvBool   bDecompressed;
+    NvU32    oldKind;
     NvU64    tFlushNs;
     NvU64    tInvalNs;
     NvHandle hClients[VE_MAX_CHANNELS];
@@ -136,6 +142,18 @@ typedef struct
     NvU64 lastNs;
 } VE_PID_RESUMED;
 
+#define VE_NUM_WINDOWS     3   // 4 KiB, 64 KiB, 2 MiB pages
+
+//
+// Activity logging (vram_reclaim_log): summaries at 1, every moved object
+// at 2 (default), at the kernel's info priority; 3 also compares each copy with
+// its source. Failures always go through NV_PRINTF.
+//
+#define VE_LOG_SUMMARY     1
+#define VE_LOG_DETAIL      2
+#define VE_LOG_VERIFY      3
+#define VE_LOG(lvl, ...)   do { if (osVramReclaimLogLevel() >= (lvl)) osVramReclaimLog(__VA_ARGS__); } while (0)
+
 typedef struct
 {
     TMR_EVENT     *pTmrEvent;
@@ -156,6 +174,14 @@ typedef struct
     NvU32          numPids;
     VE_PID_EVICTED pids[VE_MAX_TRACKED_PIDS];
     VE_PID_RESUMED resumed[VE_MAX_TRACKED_PIDS];
+    // Virtual-mode copy engine with FB aliases per compressible kind (vram_reclaim_compressed).
+    CeUtils       *pCeUtilsV;
+    NvU64          winVA[VE_NUM_WINDOWS];
+    NvU64          dstWinVA[VE_NUM_WINDOWS];
+    NvU64          winSize[VE_NUM_WINDOWS];
+    NvHandle       hKindPhys;
+    NvBool         bCeSetupDone;
+    volatile NvU32 ceSetupPending;
 } VE_GPU_STATE;
 
 static VE_GPU_STATE s_veState[NV_MAX_DEVICES];
@@ -294,8 +320,8 @@ vidmemRechargeCurrent(void)
     }
 
     if (charged != 0 || failed != 0)
-        NV_PRINTF(LEVEL_ERROR, "vramevict: recharged %u object(s), %llu MiB to pid %u's cgroup (%u over limit, left uncharged)\n",
-                  charged, bytes / VE_MIB, pid, failed);
+        VE_LOG(VE_LOG_SUMMARY, "vramevict: recharged %u object(s), %llu MiB to pid %u's cgroup (%u over limit, left uncharged)\n",
+               charged, bytes / VE_MIB, pid, failed);
 }
 
 void
@@ -307,6 +333,7 @@ vidmemEvictForgetMemory(Memory *pMemory)
 
 static void _veArmPromotion(OBJGPU *pGpu);
 static NvBool _vePidActive(VE_GPU_STATE *pS, NvU32 pid, NvU64 now);
+static void _veCompareCopies(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pVram, MEMORY_DESCRIPTOR *pSys, const char *what);
 
 //
 // Third-party P2P (CUDA RDMA / GPUDirect) registrations cache pMemory->pMemDesc
@@ -458,6 +485,24 @@ static const char *s_veInelNames[VE_INEL_COUNT] =
     "not-fb", "not-pma", "dup", "gsp", "kmap", "cpumap", "depref", "heap", "local", "bar1", "hwres", "mappable", "compressed"
 };
 
+//
+// Compressed surfaces can only be read back as data through a mapping with
+// their own kind; a physical copy-engine read returns the stored bytes. They
+// are moved only with vram_reclaim_compressed set and an FB alias for their
+// kind on the virtual-mode copy engine.
+//
+static NvBool
+_veCanMoveKind(OBJGPU *pGpu, NvU32 kind, NvU32 pid)
+{
+    VE_GPU_STATE *pS = &s_veState[pGpu->gpuInstance];
+
+    if (!memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_COMPRESSIBLE, kind))
+        return NV_TRUE;
+    if (osVramReclaimCompressed() < (memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_Z, kind) ? 2 : 1))
+        return NV_FALSE;
+    return pS->pCeUtilsV != NULL;
+}
+
 // Returns VE_INEL_COUNT if pMemory may be evicted, else the first reason it may not.
 static NvU32
 _veIneligibleReason(OBJGPU *pGpu, Memory *pMemory)
@@ -483,9 +528,12 @@ _veIneligibleReason(OBJGPU *pGpu, Memory *pMemory)
         return VE_INEL_HEAP;
     if (memdescGetFlag(pMd, MEMDESC_FLAGS_ALLOC_AS_LOCALIZED))
         return VE_INEL_LOCAL;
-    // A physical copy of a compressed surface returns the stored blocks, not the data.
-    if (memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_COMPRESSIBLE, memdescGetPteKind(pMd)))
-        return VE_INEL_COMPRESSED;
+    {
+        RmClient *pOwner = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
+
+        if (!_veCanMoveKind(pGpu, memdescGetPteKind(pMd), pOwner ? pOwner->ProcID : 0))
+            return VE_INEL_COMPRESSED;
+    }
     // vidmemConstruct takes one static BAR1 reference for default-kind memory; anything more is a BAR1 mapping.
     if (pMd->staticBar1MappingRefCount > 1 ||
         (pMd->staticBar1MappingRefCount == 1 &&
@@ -585,6 +633,20 @@ _veCollectMaps(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV)
                 else if (pV->pageSize != pDmi->mapPageSize)
                 {
                     pV->skipReason = "mixed mapping page sizes";
+                    return NV_ERR_NOT_SUPPORTED;
+                }
+                //
+                // A compressed allocation that is also mapped with another kind
+                // (suballocator blocks get an uncompressed alias over the whole
+                // range) holds data in both forms: images written through the
+                // alias bypass the compression tags, which may still describe
+                // whatever was drawn there before. No single read is right for
+                // all of it, so it stays in video memory.
+                //
+                if (memmgrIsKind_HAL(GPU_GET_MEMORY_MANAGER(pGpu), FB_IS_KIND_COMPRESSIBLE, memdescGetPteKind(pOld)) &&
+                    memdescGetPteKind(pDmi->pMemDesc) != memdescGetPteKind(pOld))
+                {
+                    pV->skipReason = "compressed, also mapped with another kind";
                     return NV_ERR_NOT_SUPPORTED;
                 }
 
@@ -1074,6 +1136,317 @@ _veAllocSysmem(OBJGPU *pGpu, MEMORY_DESCRIPTOR *pOld, NvU64 size, RM_ATTR_PAGE_S
     return NV_OK;
 }
 
+static NvU64
+_veFirstVa(VE_VICTIM *pV)
+{
+    return (pV->numMaps != 0 && pV->maps[0].pDmi != NULL) ? pV->maps[0].pDmi->DmaOffset : 0;
+}
+
+// Free the video memory an eviction moved away from.
+static void
+_veReleaseOld(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pOld)
+{
+    NV_ASSERT_OK(memmgrFree(pGpu, GPU_GET_MEMORY_MANAGER(pGpu), pOld->pHeap,
+                            RES_GET_CLIENT_HANDLE(pMemory), RES_GET_PARENT_HANDLE(pMemory),
+                            0, pMemory->HeapOwner, pOld));
+}
+
+static const NvU64 s_veWinPageSize[VE_NUM_WINDOWS] = { RM_PAGE_SIZE, RM_PAGE_SIZE_64K, RM_PAGE_SIZE_HUGE };
+static const NvU64 s_veWinSize[VE_NUM_WINDOWS]     = { 64ULL * VE_MIB, 1024ULL * VE_MIB, 1024ULL * VE_MIB };
+
+//
+// Copy a compressed surface to system memory with the virtual-mode copy
+// engine, reading it through a mapping that mirrors its owner's: the window
+// for the owner's page size is rewritten with the surface's own pages, kind
+// and compression info, piece by piece, and copied linearly from.
+//
+// Depth/stencil kinds arrange the bytes of a GOB differently from what a
+// kind-less write stores, so for those the system memory copy is written
+// through a second window that mirrors the mapping the owner gets of it
+// (uncompressed depth/stencil kind, same page size).
+//
+static NV_STATUS
+_veMirrorCopy(OBJGPU *pGpu, VE_GPU_STATE *pS, MEMORY_DESCRIPTOR *pOld, MEMORY_DESCRIPTOR *pNew, NvU64 pageSize)
+{
+    MemoryManager    *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    VirtMemAllocator *pDma           = GPU_GET_DMA(pGpu);
+    OBJVASPACE       *pVAS;
+    NvU64             size = memdescGetSize(pOld);
+    NvU64             winVA = 0;
+    NvU64             dstWinVA = 0;
+    NvU64             winSize = 0;
+    NvU64             off;
+    NvU32             w;
+    NvBool            bZ = memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_Z, memdescGetPteKind(pOld));
+    NV_STATUS         status = NV_OK;
+
+    if (pS->pCeUtilsV == NULL || pS->pCeUtilsV->pChannel == NULL)
+        return NV_ERR_NOT_READY;
+    pVAS = pS->pCeUtilsV->pChannel->pVAS;
+    for (w = 0; w < VE_NUM_WINDOWS; w++)
+    {
+        if (s_veWinPageSize[w] == pageSize)
+        {
+            winVA    = pS->winVA[w];
+            dstWinVA = pS->dstWinVA[w];
+            winSize  = pS->winSize[w];
+        }
+    }
+    if (winVA == 0 || pVAS == NULL || (size % pageSize) != 0 || (bZ && dstWinVA == 0))
+        return NV_ERR_NOT_SUPPORTED;
+
+    for (off = 0; off < size && status == NV_OK; off += winSize)
+    {
+        NvU64                  len  = NV_MIN(winSize, size - off);
+        MEMORY_DESCRIPTOR     *pSub = NULL;
+        MEMORY_DESCRIPTOR     *pDstSub = NULL;
+        COMPR_INFO             comprInfo;
+        NvU32                  kind;
+        DMA_PAGE_ARRAY         pageArray;
+        CEUTILS_MEMCOPY_PARAMS copy = {0};
+
+        status = memdescCreateSubMem(&pSub, pOld, pGpu, off, len);
+        if (status != NV_OK)
+            break;
+        status = memmgrGetKindComprFromMemDesc(pMemoryManager, pSub, 0, &kind, &comprInfo);
+        if (status == NV_OK)
+        {
+            dmaPageArrayInitWithFlags(&pageArray, memdescGetPteArray(pSub, AT_GPU),
+                                      memdescGetContiguity(pSub, AT_GPU) ? 1 : pSub->PageCount, 0, 0);
+            pageArray.PteAdjust = pSub->PteAdjust;
+            status = dmaUpdateVASpace_HAL(pGpu, pDma, pVAS, pSub, NULL, winVA, winVA + len - 1,
+                                          DMA_UPDATE_VASPACE_FLAGS_UPDATE_ALL |
+                                          DMA_UPDATE_VASPACE_FLAGS_ALLOW_REMAP,
+                                          &pageArray, &comprInfo, 0, NV_MMU_PTE_VALID_TRUE,
+                                          GMMU_APERTURE_VIDEO, NV_FALSE, BUS_INVALID_PEER,
+                                          NVLINK_INVALID_FABRIC_ADDR, DMA_DEFER_TLB_INVALIDATE,
+                                          NV_FALSE, pageSize);
+        }
+        if (status == NV_OK && bZ)
+        {
+            GMMU_APERTURE aperture;
+
+            status = memdescCreateSubMem(&pDstSub, pNew, pGpu, off, len);
+            if (status == NV_OK)
+            {
+                memdescSetPteKind(pDstSub, memmgrGetUncompressedKind_HAL(pGpu, pMemoryManager,
+                                                                         memdescGetPteKind(pOld), NV_FALSE));
+                memdescSetPageSize(pDstSub, AT_GPU, pageSize);
+                status = memmgrGetKindComprFromMemDesc(pMemoryManager, pDstSub, 0, &kind, &comprInfo);
+            }
+            if (status == NV_OK)
+            {
+                aperture = (memdescGetCpuCacheSnoop(pDstSub) == MEMDESC_CACHE_SNOOP_DISABLE) ?
+                           GMMU_APERTURE_SYS_NONCOH : GMMU_APERTURE_SYS_COH;
+                dmaPageArrayInitWithFlags(&pageArray, memdescGetPteArray(pDstSub, AT_GPU),
+                                          memdescGetContiguity(pDstSub, AT_GPU) ? 1 : pDstSub->PageCount, 0, 0);
+                pageArray.PteAdjust = pDstSub->PteAdjust;
+                status = dmaUpdateVASpace_HAL(pGpu, pDma, pVAS, pDstSub, NULL, dstWinVA, dstWinVA + len - 1,
+                                              DMA_UPDATE_VASPACE_FLAGS_UPDATE_ALL |
+                                              DMA_UPDATE_VASPACE_FLAGS_ALLOW_REMAP,
+                                              &pageArray, &comprInfo, 0, NV_MMU_PTE_VALID_TRUE,
+                                              aperture,
+                                              dmaIsDefaultGpuUncached_HAL(pDma, pDstSub, aperture, NV_FALSE),
+                                              BUS_INVALID_PEER, NVLINK_INVALID_FABRIC_ADDR,
+                                              DMA_DEFER_TLB_INVALIDATE, NV_FALSE, pageSize);
+            }
+        }
+        if (status == NV_OK)
+        {
+            gvaspaceInvalidateTlb(dynamicCast(pVAS, OBJGVASPACE), pGpu, PTE_DOWNGRADE);
+            copy.pSrcMemDesc  = pSub;
+            copy.pDstMemDesc  = (pDstSub != NULL) ? pDstSub : pNew;
+            copy.dstOffset    = (pDstSub != NULL) ? 0 : off;
+            copy.length       = len;
+            copy.flags        = NV0050_CTRL_MEMCOPY_FLAGS_DEFAULT;
+            copy.srcVirtualVA = winVA;
+            copy.dstVirtualVA = (pDstSub != NULL) ? dstWinVA : 0;
+            status = ceutilsMemcopy(pS->pCeUtilsV, &copy);
+        }
+        if (pDstSub != NULL)
+            memdescDestroy(pDstSub);
+        memdescDestroy(pSub);
+    }
+    return status;
+}
+
+//
+// Work item (API lock held, GPU lock not held): create the virtual-mode copy
+// engine and map the FB once more for every compressible kind, so evictions
+// can read compressed surfaces through their own kind. Mirrors how CeUtils
+// builds its own (scrubber-kind) FB alias: the virtual range is allocated
+// without the GPU lock, the physical alias and the mapping with it.
+//
+static void
+_veCeSetup(NvU32 gpuInstance, void *pArgs)
+{
+    OBJGPU        *pGpu = gpumgrGetGpu(gpuInstance);
+    VE_GPU_STATE  *pS;
+    MemoryManager *pMemoryManager;
+    OBJCHANNEL    *pChannel;
+    RM_API        *pRmApi;
+    NvU32          w;
+    NvU32          i;
+    NvU32          numAliases = 0;
+
+    if (pGpu == NULL || gpuInstance >= NV_MAX_DEVICES)
+        return;
+    pS = &s_veState[gpuInstance];
+    pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+
+    if (rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM) != NV_OK)
+        goto out;
+    if (pS->pCeUtilsV == NULL && !pS->bSuspended)
+    {
+        NV0050_ALLOCATION_PARAMETERS ceParams = {0};
+        NV_STATUS                    status;
+
+        ceParams.flags = DRF_DEF(0050_CEUTILS, _FLAGS, _VIRTUAL_MODE, _TRUE) |
+                         DRF_DEF(0050_CEUTILS, _FLAGS, _NO_BAR1_USE, _TRUE);
+        status = objCreate(&pS->pCeUtilsV, pMemoryManager, CeUtils, pGpu, NULL, &ceParams);
+        if (status != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "vramevict: virtual-mode copy engine: create failed: 0x%x\n", status);
+            pS->pCeUtilsV = NULL;
+        }
+    }
+    if (pS->pCeUtilsV == NULL || pS->pCeUtilsV->pChannel == NULL)
+    {
+        rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+        goto out;
+    }
+    pChannel  = pS->pCeUtilsV->pChannel;
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+
+    //
+    // One physical alias of the FB with the scrubber's kind (generic
+    // compressible, which RM accepts for physical memory); every kind gets its own virtual range
+    // mapped onto it with PAGE_KIND_OVERRIDE, so depth/stencil kinds do not
+    // go through physical-memory kind selection.
+    //
+    if (rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM) != NV_OK)
+        goto out;
+    pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+    if (pS->hKindPhys == 0)
+    {
+        NV_PHYSICAL_MEMORY_ALLOCATION_PARAMS physParams = {0};
+        NvHandle                             hPhys = 0;
+        NV_STATUS                            status;
+
+        memmgrGetPteKindForScrubber_HAL(pMemoryManager, &physParams.format);
+        status = clientGenResourceHandle(pChannel->pRsClient, &hPhys);
+        if (status == NV_OK)
+            status = pRmApi->AllocWithHandle(pRmApi, pChannel->hClient, pChannel->deviceId, hPhys,
+                                             NV01_MEMORY_LOCAL_PHYSICAL, &physParams, sizeof(physParams));
+        if (status == NV_OK)
+            pS->hKindPhys = hPhys;
+        else
+            NV_PRINTF(LEVEL_ERROR, "vramevict: physical FB alias failed: 0x%x\n", status);
+    }
+    rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+    if (pS->hKindPhys == 0)
+        goto out;
+
+    //
+    // Two windows per page size (source and destination), pre-mapped onto the
+    // alias so their page tables exist; copies only rewrite PTEs inside them.
+    //
+    for (i = 0; i < 2 * VE_NUM_WINDOWS; i++)
+    {
+        NvU64                      *pWinVA = (i < VE_NUM_WINDOWS) ? &pS->winVA[i % VE_NUM_WINDOWS] :
+                                                                    &pS->dstWinVA[i % VE_NUM_WINDOWS];
+        NV_MEMORY_ALLOCATION_PARAMS virtParams = {0};
+        NVOS46_PARAMETERS           mapParams  = {0};
+        NvHandle                    hVirt = 0;
+        NvU32                       pageAttr;
+        NvU32                       mapPage;
+        NV_STATUS                   status;
+
+        w = i % VE_NUM_WINDOWS;
+        if (*pWinVA != 0)
+            continue;
+        switch (s_veWinPageSize[w])
+        {
+            case RM_PAGE_SIZE:
+                pageAttr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _4KB);
+                mapPage  = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _4KB);
+                break;
+            case RM_PAGE_SIZE_64K:
+                pageAttr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _BIG);
+                mapPage  = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _BIG);
+                break;
+            default:
+                pageAttr = DRF_DEF(OS32, _ATTR, _PAGE_SIZE, _HUGE);
+                mapPage  = DRF_DEF(OS46, _FLAGS, _PAGE_SIZE, _HUGE);
+                break;
+        }
+
+        // Virtual range: API lock only, like the CeUtils identity mapping.
+        pRmApi = rmapiGetInterface(RMAPI_API_LOCK_INTERNAL);
+        status = clientGenResourceHandle(pChannel->pRsClient, &hVirt);
+        if (status == NV_OK)
+        {
+            virtParams.owner     = NVOS32_TYPE_OWNER_RM;
+            virtParams.type      = NVOS32_TYPE_IMAGE;
+            virtParams.size      = s_veWinSize[w];
+            virtParams.attr      = DRF_DEF(OS32, _ATTR, _LOCATION, _PCI) | pageAttr;
+            virtParams.attr2     = (s_veWinPageSize[w] == RM_PAGE_SIZE_HUGE) ?
+                                   DRF_DEF(OS32, _ATTR2, _PAGE_SIZE_HUGE, _2MB) : NVOS32_ATTR2_NONE;
+            virtParams.flags     = NVOS32_ALLOC_FLAGS_VIRTUAL | NVOS32_ALLOC_FLAGS_LAZY |
+                                   NVOS32_ALLOC_FLAGS_ALIGNMENT_FORCE;
+            virtParams.alignment = RM_PAGE_SIZE_HUGE;
+            virtParams.hVASpace  = pChannel->hVASpaceId;
+            status = pRmApi->AllocWithHandle(pRmApi, pChannel->hClient, pChannel->deviceId, hVirt,
+                                             NV50_MEMORY_VIRTUAL, &virtParams, sizeof(virtParams));
+        }
+
+        // Pre-map it with this page size: GPU lock held.
+        if (status == NV_OK)
+            status = rmGpuLocksAcquire(GPUS_LOCK_FLAGS_NONE, RM_LOCK_MODULES_MEM);
+        if (status == NV_OK)
+        {
+            pRmApi = rmapiGetInterface(RMAPI_GPU_LOCK_INTERNAL);
+            mapParams.hClient = pChannel->hClient;
+            mapParams.hDevice = pChannel->deviceId;
+            mapParams.hDma    = hVirt;
+            mapParams.hMemory = pS->hKindPhys;
+            mapParams.offset  = 0;
+            mapParams.length  = s_veWinSize[w];
+            mapParams.flags   = mapPage;
+            status = pRmApi->Map(pRmApi, &mapParams);
+            if (status == NV_OK)
+            {
+                *pWinVA        = mapParams.dmaOffset;
+                pS->winSize[w] = s_veWinSize[w];
+                numAliases++;
+            }
+            rmGpuLocksRelease(GPUS_LOCK_FLAGS_NONE, NULL);
+        }
+        if (status != NV_OK)
+            NV_PRINTF(LEVEL_ERROR, "vramevict: %s copy window for %llu KiB pages failed: 0x%x\n",
+                      (i < VE_NUM_WINDOWS) ? "source" : "destination", s_veWinPageSize[w] >> 10, status);
+    }
+    VE_LOG(VE_LOG_SUMMARY, "vramevict: virtual-mode copy engine ready, %u of %u copy window(s) for compressed surfaces\n",
+           numAliases, 2 * VE_NUM_WINDOWS);
+out:
+    pS->bCeSetupDone   = NV_TRUE;
+    pS->ceSetupPending = 0;
+}
+
+// Drop the virtual-mode copy engine; its client takes the aliases with it.
+static void
+_veCeDestroy(VE_GPU_STATE *pS)
+{
+    if (pS->pCeUtilsV != NULL)
+        objDelete(pS->pCeUtilsV);
+    pS->pCeUtilsV = NULL;
+    portMemSet(pS->winVA, 0, sizeof(pS->winVA));
+    portMemSet(pS->dstWinVA, 0, sizeof(pS->dstWinVA));
+    portMemSet(pS->winSize, 0, sizeof(pS->winSize));
+    pS->hKindPhys     = 0;
+    pS->bCeSetupDone  = NV_FALSE;
+}
+
 static NV_STATUS
 _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 {
@@ -1157,7 +1530,29 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
     pV->dstRuns    = _veCountRuns(pNew);
     pV->tCopyNs    = _veNowNs();
     pV->tQuiesceNs = pV->tCopyNs - pV->tQuiesceNs;
-    status = ceutilsMemcopy(pCeUtils, &copyParams);
+    pV->oldKind = memdescGetPteKind(pOld);
+    if (memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_COMPRESSIBLE, memdescGetPteKind(pOld)))
+    {
+        //
+        // A physical copy-engine read returns what is stored in the pages, not
+        // the data: compressed blocks come back compressed and blocks cleared
+        // through compression come back as whatever the pages held before.
+        // Read it through a mapping that mirrors the owner's (same pages, kind,
+        // compression info and page size) on the virtual-mode copy engine,
+        // which decompresses on read.
+        //
+        VE_GPU_STATE *pS = &s_veState[pGpu->gpuInstance];
+
+        status = _veMirrorCopy(pGpu, pS, pOld, pNew, pV->pageSize);
+        if (status == NV_OK)
+            pV->bDecompressed = NV_TRUE;
+        else
+            pV->skipReason = "compressed copy not possible";
+    }
+    else
+    {
+        status = ceutilsMemcopy(pCeUtils, &copyParams);
+    }
     pV->tCopyNs  = _veNowNs() - pV->tCopyNs;
     pV->tRemapNs = _veNowNs();
     if (status != NV_OK)
@@ -1165,6 +1560,9 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
         NV_PRINTF(LEVEL_ERROR, "vramevict: copy of %llu MiB failed: 0x%x\n", size / VE_MIB, status);
         goto fail_free;
     }
+    if (osVramReclaimLogLevel() >= VE_LOG_VERIFY && !pV->bDecompressed &&
+        !memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_Z, pV->oldKind))
+        _veCompareCopies(pGpu, pMemory, pOld, pNew, "EVICT");
 
     for (i = 0; i < pV->numMaps; i++)
     {
@@ -1216,9 +1614,7 @@ _veEvictOne(OBJGPU *pGpu, Memory *pMemory, VE_VICTIM *pV, VE_QUIESCE *pQ)
 
     pMemory->pMemDesc = pNew;
     NV_ASSERT(pOld->RefCount == 1);
-    NV_ASSERT_OK(memmgrFree(pGpu, pMemoryManager, pOld->pHeap,
-                            RES_GET_CLIENT_HANDLE(pMemory), RES_GET_PARENT_HANDLE(pMemory),
-                            0, pMemory->HeapOwner, pOld));
+    _veReleaseOld(pGpu, pMemory, pOld);
 
     return NV_OK;
 
@@ -1313,7 +1709,7 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
             }
         }
 
-        if (inelTotal >= 64 * VE_MIB)
+        if (inelTotal >= 64 * VE_MIB && osVramReclaimLogLevel() >= VE_LOG_DETAIL)
         {
             char  buf[256];
             NvU32 len = 0;
@@ -1325,7 +1721,7 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
                 if (inel[r] != 0)
                     len += nvDbgSnprintf(buf + len, sizeof(buf) - len, " %s=%lluM", s_veInelNames[r], inel[r] / VE_MIB);
             }
-            NV_PRINTF(LEVEL_INFO, "vramevict: pid %u ineligible %llu MiB:%s\n", pRmClient->ProcID, inelTotal / VE_MIB, buf);
+            osVramReclaimLog("vramevict: pid %u ineligible %llu MiB:%s\n", pRmClient->ProcID, inelTotal / VE_MIB, buf);
         }
 
         // Promoted objects awaiting re-charge borrow a sibling's charge for protection checks.
@@ -1419,23 +1815,23 @@ _veEvictForAllocImpl(OBJGPU *pGpu, RsClient *pRequester, NvU64 bytesNeeded, void
             _veNoteEvicted(pGpu, pCands[i].pMemory, pOwner ? pOwner->ProcID : 0, pCands[i].size);
             freed += pCands[i].size;
             numEvicted++;
-            NV_PRINTF(LEVEL_ERROR, "vramevict: moved %llu MiB of pid %u to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s)\n",
-                      pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0,
-                      (_veNowNs() - t0) / 1000,
-                      pV->numMaps, pV->numChannels, pV->pageSize / 1024,
-                      pV->tAllocNs / 1000, pV->tQuiesceNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
-                      pV->srcRuns, pV->dstRuns, pV->bHugeSysmem ? " 2M" : "");
+            VE_LOG(VE_LOG_DETAIL, "vramevict: moved %llu MiB of pid %u va 0x%llx kind 0x%x to sysmem in %llu us (%u mapping(s), %u channel(s), page %llu KiB; alloc %llu quiesce %llu copy %llu remap %llu us; runs src %u dst %u%s%s)\n",
+                   pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV), pV->oldKind,
+                   (_veNowNs() - t0) / 1000,
+                   pV->numMaps, pV->numChannels, pV->pageSize / 1024,
+                   pV->tAllocNs / 1000, pV->tQuiesceNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
+                   pV->srcRuns, pV->dstRuns, pV->bHugeSysmem ? " 2M" : "", pV->bDecompressed ? " decompressed" : "");
         }
         else
         {
             numSkipped++;
             if (numSkipped <= 4)
             {
-                NV_PRINTF(LEVEL_ERROR, "vramevict: skip %llu MiB of pid %u: %s (status 0x%x, refcount %u, dups %u, maps %u, page %llu KiB)\n",
-                          pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0,
-                          pV->skipReason ? pV->skipReason : "failed", status,
-                          pCands[i].pMemory->pMemDesc->RefCount, pCands[i].pMemory->pMemDesc->DupCount,
-                          pV->numMaps, pV->pageSize / 1024);
+                VE_LOG(VE_LOG_DETAIL, "vramevict: skip %llu MiB of pid %u: %s (status 0x%x, refcount %u, dups %u, maps %u, page %llu KiB)\n",
+                       pCands[i].size / VE_MIB, pOwner ? pOwner->ProcID : 0,
+                       pV->skipReason ? pV->skipReason : "failed", status,
+                       pCands[i].pMemory->pMemDesc->RefCount, pCands[i].pMemory->pMemDesc->DupCount,
+                       pV->numMaps, pV->pageSize / 1024);
             }
         }
         pCands[i].pMemory = NULL;
@@ -1454,10 +1850,10 @@ done:
         memacctPoolPut(pCands[i].pProtPool);
     if (pQ != NULL)
         _veQuiesceRelease(pGpu, pQ);
-    NV_PRINTF(LEVEL_ERROR, "vramevict: request %llu KiB from pid %u%s: %u candidate(s), %u evicted, %u skipped, %u min-protected, %u low-protected, %u active, %llu MiB freed; quiesce %u rpc(s) %llu us\n",
-              bytesNeeded / 1024, reqPid, bReqKernel ? " (kernel client)" : "",
-              numCands, numEvicted, numSkipped, numProtMin, numProtLow, numActive, freed / VE_MIB,
-              pQ ? pQ->numRpcs : 0, pQ ? pQ->tNs / 1000 : 0);
+    VE_LOG(VE_LOG_SUMMARY, "vramevict: request %llu KiB from pid %u%s: %u candidate(s), %u evicted, %u skipped, %u min-protected, %u low-protected, %u active, %llu MiB freed; quiesce %u rpc(s) %llu us\n",
+           bytesNeeded / 1024, reqPid, bReqKernel ? " (kernel client)" : "",
+           numCands, numEvicted, numSkipped, numProtMin, numProtLow, numActive, freed / VE_MIB,
+           pQ ? pQ->numRpcs : 0, pQ ? pQ->tNs / 1000 : 0);
     portMemFree(pQ);
     portMemFree(pV);
     portMemFree(pCands);
@@ -1828,6 +2224,70 @@ _veNotePromoted(OBJGPU *pGpu, VE_GPU_STATE *pS, Memory *pMemory, RmClient *pOwne
         _veRechargeAdd(pGpu, pMemory, pOwner->ProcID);
 }
 
+//
+// vram_reclaim_log >= 3: compare a fresh copy with its source while the owner
+// is still stopped. Reads go through the memory's own mappings, so surfaces
+// whose bytes the kind rearranges (decompressed copies, depth/stencil kinds)
+// are not compared.
+//
+static void
+_veCompareCopies(OBJGPU *pGpu, Memory *pMemory, MEMORY_DESCRIPTOR *pVram, MEMORY_DESCRIPTOR *pSys, const char *what)
+{
+    MemoryManager *pMemoryManager = GPU_GET_MEMORY_MANAGER(pGpu);
+    RmClient      *pOwner = dynamicCast(RES_GET_CLIENT(pMemory), RmClient);
+    const NvU64    chunk  = 64 * 1024;
+    NvU64          size   = memdescGetSize(pSys);
+    NvU64          step   = (size > 4 * VE_MIB) ? VE_MIB : chunk;
+    NvU32         *pA     = portMemAllocNonPaged(chunk);
+    NvU32         *pB     = portMemAllocNonPaged(chunk);
+    NvU64          off;
+    NvU64          bad = 0;
+    NvU64          firstOff = 0;
+    NvU32          gotV = 0;
+    NvU32          gotS = 0;
+
+    if (pA == NULL || pB == NULL || pVram == NULL || memdescGetAddressSpace(pVram) != ADDR_FBMEM)
+        goto done;
+    for (off = 0; off < size; off += step)
+    {
+        TRANSFER_SURFACE sv = {0};
+        TRANSFER_SURFACE ss = {0};
+        NvU64            len = NV_MIN(chunk, size - off);
+        NvU64            k;
+
+        sv.pMemDesc = pVram;
+        sv.offset   = off;
+        ss.pMemDesc = pSys;
+        ss.offset   = off;
+        if (memmgrMemRead(pMemoryManager, &sv, pA, len, TRANSFER_FLAGS_NONE) != NV_OK ||
+            memmgrMemRead(pMemoryManager, &ss, pB, len, TRANSFER_FLAGS_NONE) != NV_OK)
+        {
+            NV_PRINTF(LEVEL_ERROR, "vramevict: %s verify: read failed\n", what);
+            goto done;
+        }
+        for (k = 0; k < len / 4; k++)
+        {
+            if (pA[k] == pB[k])
+                continue;
+            if (bad == 0)
+            {
+                firstOff = off + k * 4;
+                gotV = pA[k];
+                gotS = pB[k];
+            }
+            bad++;
+        }
+    }
+    if (bad != 0)
+        NV_PRINTF(LEVEL_ERROR,
+                  "vramevict: %s MISMATCH: pid %u %llu KiB kind 0x%x: %llu sampled words differ, first at +0x%llx (fb 0x%llx): vram %08x sysmem %08x\n",
+                  what, pOwner ? pOwner->ProcID : 0, size >> 10, memdescGetPteKind(pVram), bad, firstOff,
+                  memdescGetPhysAddr(pVram, AT_GPU, firstOff), gotV, gotS);
+done:
+    portMemFree(pA);
+    portMemFree(pB);
+}
+
 static void
 _vePromotePass(NvU32 gpuInstance, void *pArgs)
 {
@@ -1981,16 +2441,25 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
         promoted += pBatch[i].size;
         numPromoted++;
         _veNotePromoted(pGpu, pS, pBatch[i].pMemory, pOwner, pBatch[i].size);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: promoted %llu KiB of pid %u back to VRAM in %llu us (%u mapping(s), %u channel(s); quiesce %llu l2flush %llu copy %llu remap %llu us; runs src %u dst %u)\n",
-                  pBatch[i].size >> 10, pOwner ? pOwner->ProcID : 0, (_veNowNs() - t0) / 1000,
-                  pV->numMaps, pV->numChannels, pV->tQuiesceNs / 1000,
-                  pV->tFlushNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
-                  pV->srcRuns, pV->dstRuns);
+        VE_LOG(VE_LOG_DETAIL, "vramevict: promoted %llu KiB of pid %u va 0x%llx back to VRAM in %llu us (%u mapping(s), %u channel(s); quiesce %llu l2flush %llu copy %llu remap %llu us; runs src %u dst %u)\n",
+               pBatch[i].size >> 10, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV), (_veNowNs() - t0) / 1000,
+               pV->numMaps, pV->numChannels, pV->tQuiesceNs / 1000,
+               pV->tFlushNs / 1000, pV->tCopyNs / 1000, pV->tRemapNs / 1000,
+               pV->srcRuns, pV->dstRuns);
     }
 
     // No PTE references the old copies any more; drop their L2 lines once, then free them.
     if (numPromoted != 0)
         kmemsysCacheOp_HAL(pGpu, GPU_GET_KERNEL_MEMORY_SYSTEM(pGpu), NULL, FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE);
+    if (osVramReclaimLogLevel() >= VE_LOG_VERIFY)
+    {
+        for (i = 0; i < numBatch; i++)
+        {
+            if (pBatch[i].pOldSys != NULL &&
+                !memmgrIsKind_HAL(pMemoryManager, FB_IS_KIND_Z, memdescGetPteKind(pBatch[i].pMemory->pMemDesc)))
+                _veCompareCopies(pGpu, pBatch[i].pMemory, pBatch[i].pMemory->pMemDesc, pBatch[i].pOldSys, "PROMOTE");
+        }
+    }
     for (i = 0; i < numBatch; i++)
     {
         if (pBatch[i].pOldSys != NULL)
@@ -2008,9 +2477,9 @@ _vePromotePass(NvU32 gpuInstance, void *pArgs)
     {
         pS->needFree  = 0;
         pS->bFastTick = (numBatch < numCands);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: promote pass: %u of %u candidate(s), %llu MiB; alloc %llu us, locked %llu us, quiesce %u rpc(s) %llu us\n",
-                  numPromoted, numCands, promoted / VE_MIB, tAlloc / 1000, tLocked / 1000,
-                  pQ->numRpcs, pQ->tNs / 1000);
+        VE_LOG(VE_LOG_SUMMARY, "vramevict: promote pass: %u of %u candidate(s), %llu MiB; alloc %llu us, locked %llu us, quiesce %u rpc(s) %llu us\n",
+               numPromoted, numCands, promoted / VE_MIB, tAlloc / 1000, tLocked / 1000,
+               pQ->numRpcs, pQ->tNs / 1000);
     }
 
 done:
@@ -2051,6 +2520,13 @@ _vePromoteTick(OBJGPU *pGpu, OBJTMR *pTmr, TMR_EVENT *pEvent)
     }
 
     _veSampleActivity(pGpu, pS, now);
+    if (!pS->bCeSetupDone && portAtomicCompareAndSwapU32(&pS->ceSetupPending, 1, 0))
+    {
+        if (osQueueWorkItem(pGpu, _veCeSetup, NULL,
+                            (OsQueueWorkItemFlags){ .apiLock = WORKITEM_FLAGS_API_LOCK_READ_WRITE,
+                                                    .bDropOnUnloadQueueFlush = NV_TRUE }) != NV_OK)
+            pS->ceSetupPending = 0;
+    }
     _veMaybeQueueTrim(pGpu, pS, now);
     _veMaybeQueueBudget(pGpu, pS, now);
     if (pS->evictedBytes == 0)
@@ -2139,6 +2615,7 @@ vidmemEvictSuspend(OBJGPU *pGpu)
     if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
         return;
     pS = &s_veState[pGpu->gpuInstance];
+    _veCeDestroy(pS);
     pS->bSuspended = NV_TRUE;
     if (pS->pTmrEvent != NULL)
         tmrEventDestroy(GPU_GET_TIMER(pGpu), pS->pTmrEvent);
@@ -2146,8 +2623,8 @@ vidmemEvictSuspend(OBJGPU *pGpu)
     pS->bTimerArmed = NV_FALSE;
     pS->bFastTick   = NV_FALSE;
     pS->numChans    = 0;
-    NV_PRINTF(LEVEL_ERROR, "vramevict: suspend: timer stopped, %llu MiB stays in system memory\n",
-              pS->evictedBytes / VE_MIB);
+    VE_LOG(VE_LOG_SUMMARY, "vramevict: suspend: timer stopped, %llu MiB stays in system memory\n",
+           pS->evictedBytes / VE_MIB);
 }
 
 void
@@ -2161,8 +2638,8 @@ vidmemEvictResume(OBJGPU *pGpu)
     pS->bSuspended  = NV_FALSE;
     pS->lastEvictNs = _veNowNs();
     _veArmPromotion(pGpu);
-    NV_PRINTF(LEVEL_ERROR, "vramevict: resume: timer re-armed, %llu MiB in system memory to promote when used\n",
-              pS->evictedBytes / VE_MIB);
+    VE_LOG(VE_LOG_SUMMARY, "vramevict: resume: timer re-armed, %llu MiB in system memory to promote when used\n",
+           pS->evictedBytes / VE_MIB);
 }
 
 void
@@ -2173,6 +2650,7 @@ vidmemEvictTeardown(OBJGPU *pGpu)
     if (pGpu == NULL || pGpu->gpuInstance >= NV_MAX_DEVICES)
         return;
     pS = &s_veState[pGpu->gpuInstance];
+    _veCeDestroy(pS);
     if (pS->pTmrEvent != NULL)
         tmrEventDestroy(GPU_GET_TIMER(pGpu), pS->pTmrEvent);
     pS->pTmrEvent    = NULL;
@@ -2388,7 +2866,9 @@ _veTrimPass(NvU32 gpuInstance, void *pArgs)
         if (_veEvictOne(pGpu, pCands[i].pMemory, pV, pQ) != NV_OK)
             continue;
         _veNoteEvicted(pGpu, pCands[i].pMemory, pOwner ? pOwner->ProcID : 0, pCands[i].size);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: trimmed %llu KiB of idle pid %u\n", pCands[i].size >> 10, pOwner ? pOwner->ProcID : 0);
+        VE_LOG(VE_LOG_DETAIL, "vramevict: trimmed %llu KiB of idle pid %u va 0x%llx kind 0x%x (%u mapping(s), page %llu KiB%s)\n",
+               pCands[i].size >> 10, pOwner ? pOwner->ProcID : 0, _veFirstVa(pV), pV->oldKind,
+               pV->numMaps, pV->pageSize / 1024, pV->bDecompressed ? ", decompressed" : "");
         trimmed += pCands[i].size;
         numTrimmed++;
     }
@@ -2405,9 +2885,9 @@ _veTrimPass(NvU32 gpuInstance, void *pArgs)
     if (numCands != 0)
     {
         pmaGetFreeMemory(pPma, &freeNow);
-        NV_PRINTF(LEVEL_ERROR, "vramevict: trim%s: %u idle process(es), %u of %u object(s), %llu MiB to sysmem; free %llu -> %llu MiB of %llu; quiesce %u rpc(s) %llu us\n",
-                  bTight ? " (tight)" : "", numPids, numTrimmed, numCands, trimmed / VE_MIB,
-                  freeBefore / VE_MIB, freeNow / VE_MIB, total / VE_MIB, pQ->numRpcs, pQ->tNs / 1000);
+        VE_LOG(VE_LOG_SUMMARY, "vramevict: trim%s: %u idle process(es), %u of %u object(s), %llu MiB to sysmem; free %llu -> %llu MiB of %llu; quiesce %u rpc(s) %llu us\n",
+               bTight ? " (tight)" : "", numPids, numTrimmed, numCands, trimmed / VE_MIB,
+               freeBefore / VE_MIB, freeNow / VE_MIB, total / VE_MIB, pQ->numRpcs, pQ->tNs / 1000);
     }
 
 done:
@@ -2538,8 +3018,8 @@ _veBudgetPass(NvU32 gpuInstance, void *pArgs)
     pmaRepublishStats(pPma);
 
     if ((bonus > old ? bonus - old : old - bonus) >= 256ULL * VE_MIB)
-        NV_PRINTF(LEVEL_ERROR, "vramevict: budget: reclaimable %llu MiB from %u idle process(es) (was %llu MiB), free %llu MiB\n",
-                  bonus / VE_MIB, numPids, old / VE_MIB, freeBytes / VE_MIB);
+        VE_LOG(VE_LOG_SUMMARY, "vramevict: budget: reclaimable %llu MiB from %u idle process(es) (was %llu MiB), free %llu MiB\n",
+               bonus / VE_MIB, numPids, old / VE_MIB, freeBytes / VE_MIB);
 }
 
 static void
@@ -2662,8 +3142,8 @@ vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject)
     }
     if (status != NV_OK)
     {
-        NV_PRINTF(LEVEL_ERROR, "vramevict: on-demand promote of %llu KiB for export/map: no VRAM (0x%x), left in sysmem\n",
-                  size >> 10, status);
+        VE_LOG(VE_LOG_SUMMARY, "vramevict: on-demand promote of %llu KiB for export/map: no VRAM (0x%x), left in sysmem\n",
+               size >> 10, status);
         goto unlock_api;
     }
 
@@ -2686,8 +3166,12 @@ vidmemEvictPromoteHandle(NvHandle hClient, NvHandle hObject)
     _veQuiesceRelease(pGpu, pQ);
     rmDeviceGpuLocksRelease(pGpu, GPUS_LOCK_FLAGS_NONE, NULL);
 
-    NV_PRINTF(LEVEL_ERROR, "vramevict: on-demand promote of %llu KiB for export/map: %s in %llu us\n",
-              size >> 10, status == NV_OK ? "done" : "failed", (_veNowNs() - t0) / 1000);
+    if (status == NV_OK)
+        VE_LOG(VE_LOG_DETAIL, "vramevict: on-demand promote of %llu KiB for export/map in %llu us\n",
+               size >> 10, (_veNowNs() - t0) / 1000);
+    else
+        NV_PRINTF(LEVEL_ERROR, "vramevict: on-demand promote of %llu KiB for export/map failed: 0x%x\n",
+                  size >> 10, status);
 
 unlock_api:
     if (bTookApiLock)
